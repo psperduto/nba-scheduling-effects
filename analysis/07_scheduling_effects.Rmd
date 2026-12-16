@@ -1,0 +1,5107 @@
+---
+title: "07 - Scheduling Effects and Statistical Inference"
+author: "Preston Sperduto"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+# 7. Scheduling Effects and Statistical Inference
+
+## 7.1 Research Environment and Analysis Population
+
+### 7.1A Environment Initialization
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 120
+)
+
+library(tidyverse)
+library(lubridate)
+library(here)
+library(mgcv)
+library(lme4)
+library(broom)
+library(broom.mixed)
+
+set.seed(534)
+theme_set(theme_minimal(base_size = 12))
+
+knitr::opts_knit$set(root.dir = here::here())
+
+project_root <- here::here()
+```
+
+### Input and Output Paths
+
+```{r scheduling-input-paths}
+schedule_paths <- list(
+  team_games = here("data", "processed", "nba", "nba_team_games.rds"),
+  dictionary = here("data", "processed", "nba", "nba_feature_dictionary.rds"),
+  predictors = here("data", "processed", "reference", "nba_pregame_predictors.rds"),
+  excluded = here("data", "processed", "reference", "nba_excluded_predictors.rds"),
+  baseline = here("results", "nba", "baseline"),
+  ratings = here("results", "nba", "ratings"),
+  output = here("results", "nba", "scheduling"),
+  figures = here("figures", "nba", "scheduling")
+)
+
+schedule_required_files <- c(
+  schedule_paths$team_games,
+  schedule_paths$dictionary,
+  schedule_paths$predictors,
+  schedule_paths$excluded,
+  file.path(schedule_paths$ratings, "ratings_manifest.rds"),
+  file.path(schedule_paths$ratings, "historical",
+            "extended_schedule_development_results.rds"),
+  file.path(schedule_paths$ratings, "historical",
+            "recursive_schedule_development_fits.rds"),
+  file.path(schedule_paths$ratings, "tables",
+            "rating_model_designation.rds"),
+  file.path(schedule_paths$ratings, "functions",
+            "rating_functions.rds")
+)
+
+schedule_input_inventory <- tibble(
+  file = basename(schedule_required_files),
+  available = file.exists(schedule_required_files),
+  size_MB = file.info(schedule_required_files)$size / 1024^2
+)
+
+knitr::kable(schedule_input_inventory, digits = 3)
+
+stopifnot(all(schedule_input_inventory$available))
+
+schedule_output_dirs <- c(
+  schedule_paths$output,
+  file.path(schedule_paths$output,
+            c("models", "inference", "tables", "prediction", "checkpoints")),
+  schedule_paths$figures
+)
+
+invisible(lapply(
+  schedule_output_dirs,
+  dir.create,
+  recursive = TRUE,
+  showWarnings = FALSE
+))
+```
+
+### Load Research Inputs
+
+```{r scheduling-load-inputs}
+schedule_load_start <- proc.time()[["elapsed"]]
+
+nba_team_games <- readRDS(schedule_paths$team_games)
+nba_feature_dictionary <- readRDS(schedule_paths$dictionary)
+nba_pregame_predictors <- readRDS(schedule_paths$predictors)
+nba_excluded_predictors <- readRDS(schedule_paths$excluded)
+
+load_rating_output <- function(category, object) {
+  readRDS(file.path(schedule_paths$ratings, category,
+                    paste0(object, ".rds")))
+}
+
+schedule_rating_manifest <- readRDS(
+  file.path(schedule_paths$ratings, "ratings_manifest.rds")
+)
+
+schedule_rating_designation <- load_rating_output(
+  "tables", "rating_model_designation"
+)
+
+schedule_extended_ratings <- load_rating_output(
+  "historical", "extended_schedule_development_results"
+)
+
+schedule_core_ratings <- load_rating_output(
+  "historical", "recursive_schedule_development_fits"
+)
+
+schedule_rating_functions <- load_rating_output(
+  "functions", "rating_functions"
+)
+
+schedule_baseline_groups <- readRDS(file.path(
+  schedule_paths$baseline, "models",
+  "schedule_regression_groups.rds"
+))
+
+knitr::kable(schedule_rating_designation)
+
+knitr::kable(
+  tibble(
+    team_game_rows = nrow(nba_team_games),
+    team_game_columns = ncol(nba_team_games),
+    development_rating_rows = nrow(schedule_extended_ratings),
+    reusable_rating_functions = length(schedule_rating_functions),
+    load_seconds = proc.time()[["elapsed"]] - schedule_load_start
+  ),
+  digits = 3
+)
+```
+
+### Temporal Partitions
+
+```{r scheduling-temporal-partitions}
+schedule_training_seasons <- 2006:2020
+schedule_validation_seasons <- 2021:2022
+schedule_test_seasons <- 2023:2025
+
+schedule_development_team_games <- nba_team_games |>
+  filter(
+    season %in% c(
+      schedule_training_seasons,
+      schedule_validation_seasons
+    )
+  ) |>
+  mutate(
+    partition = if_else(
+      season %in% schedule_training_seasons,
+      "training", "validation"
+    )
+  )
+
+schedule_partition_inventory <- schedule_development_team_games |>
+  group_by(partition) |>
+  summarise(
+    first_season = min(season),
+    last_season = max(season),
+    team_games = n(),
+    unique_games = n_distinct(game_id),
+    franchises = n_distinct(team_id),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_partition_inventory)
+
+stopifnot(
+  all(schedule_development_team_games$season <= 2022),
+  identical(schedule_rating_manifest$training_seasons,
+            schedule_training_seasons),
+  identical(schedule_rating_manifest$validation_seasons,
+            schedule_validation_seasons),
+  identical(schedule_rating_manifest$final_test_seasons,
+            schedule_test_seasons),
+  schedule_rating_manifest$primary_quality_model == "H4"
+)
+```
+
+### Rating Data Inventory
+
+```{r scheduling-rating-inventory}
+schedule_extended_inventory <- schedule_extended_ratings |>
+  group_by(model, partition) |>
+  summarise(
+    games = n(),
+    unique_games = n_distinct(game_id),
+    first_season = min(season),
+    last_season = max(season),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_extended_inventory)
+
+cat("\nExtended rating columns:\n")
+print(names(schedule_extended_ratings))
+
+cat("\nCore rating models:\n")
+print(names(schedule_core_ratings))
+
+cat("\nCore rating object structure:\n")
+str(schedule_core_ratings, max.level = 2, list.len = 15)
+
+cat("\nBaseline scheduling groups:\n")
+print(schedule_baseline_groups)
+
+stopifnot(
+  all(schedule_extended_ratings$season <= 2022),
+  all(c("E0", "E1", "E2", "E3", "E4") %in%
+        schedule_extended_ratings$model),
+  !anyDuplicated(
+    schedule_extended_ratings[c("model", "game_id")]
+  )
+)
+```
+
+### Initialization Checkpoint
+
+```{r scheduling-initialization-checkpoint}
+schedule_initialization_checks <- tibble(
+  check = c(
+    "Required inputs available",
+    "Phase 06 validation passed",
+    "Development population isolated",
+    "Final test seasons excluded from analysis",
+    "Primary rating model designated",
+    "Extended rating specifications available",
+    "Unique model-game rating records"
+  ),
+  passed = c(
+    all(schedule_input_inventory$available),
+    all(schedule_rating_manifest$validation$passed),
+    nrow(schedule_development_team_games) > 0,
+    all(schedule_development_team_games$season <= 2022),
+    schedule_rating_manifest$primary_quality_model == "H4",
+    all(paste0("E", 0:4) %in% schedule_extended_ratings$model),
+    !anyDuplicated(
+      schedule_extended_ratings[c("model", "game_id")]
+    )
+  )
+)
+
+knitr::kable(schedule_initialization_checks)
+stopifnot(all(schedule_initialization_checks$passed))
+
+saveRDS(
+  list(
+    input_inventory = schedule_input_inventory,
+    partition_inventory = schedule_partition_inventory,
+    rating_inventory = schedule_extended_inventory,
+    validation = schedule_initialization_checks
+  ),
+  file.path(schedule_paths$output,
+            "checkpoints", "07_initialization.rds")
+)
+
+cat("PHASE 07 INITIALIZATION: PASSED\n")
+cat("INITIALIZATION CHECKPOINT: SAVED\n")
+```
+
+
+
+
+
+
+### 7.1B Quality-Adjusted Analysis Population
+
+```{r scheduling-analysis-population}
+# Primary unscheduled dynamic ratings
+schedule_quality_ratings <- schedule_extended_ratings |>
+  filter(model == "E0") |>
+  transmute(
+    game_id,
+    quality_home = home_rating_pre,
+    quality_away = away_rating_pre,
+    quality_difference = quality_home - quality_away,
+    adaptive_home_advantage = home_advantage_pre,
+    quality_expected_margin = predicted_margin,
+    quality_win_probability = predicted_home_probability
+  )
+
+# Recovery-adjusted alternative
+schedule_recovery_ratings <- schedule_extended_ratings |>
+  filter(model == "E1") |>
+  transmute(
+    game_id,
+    recovery_quality_home = home_rating_pre,
+    recovery_quality_away = away_rating_pre,
+    recovery_quality_difference =
+      recovery_quality_home - recovery_quality_away,
+    recovery_expected_margin = predicted_margin,
+    recovery_contribution = scheduling_contribution
+  )
+
+# Comprehensive scheduling-adjusted alternative
+schedule_extended_quality <- schedule_extended_ratings |>
+  filter(model == "E4") |>
+  transmute(
+    game_id,
+    extended_quality_difference =
+      home_rating_pre - away_rating_pre,
+    extended_expected_margin = predicted_margin,
+    extended_schedule_contribution = scheduling_contribution
+  )
+
+# One observation per regular-season game
+schedule_home_population <- schedule_development_team_games |>
+  filter(
+    is_home == 1,
+    season_type == 2,
+    neutral_site == 0,
+    as.character(game_id) != "271219001"
+  )
+
+schedule_analysis_data <- schedule_home_population |>
+  left_join(
+    schedule_quality_ratings,
+    by = "game_id",
+    relationship = "one-to-one"
+  ) |>
+  left_join(
+    schedule_recovery_ratings,
+    by = "game_id",
+    relationship = "one-to-one"
+  ) |>
+  left_join(
+    schedule_extended_quality,
+    by = "game_id",
+    relationship = "one-to-one"
+  ) |>
+  arrange(game_date_time, game_id)
+
+schedule_analysis_inventory <- schedule_analysis_data |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    unique_games = n_distinct(game_id),
+    seasons = n_distinct(season),
+    mean_margin = mean(point_margin),
+    mean_quality_difference = mean(quality_difference),
+    mean_home_advantage = mean(adaptive_home_advantage),
+    mean_expected_margin = mean(quality_expected_margin),
+    missing_quality = sum(is.na(quality_difference)),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_analysis_inventory, digits = 5)
+
+stopifnot(
+  nrow(schedule_quality_ratings) == 21785,
+  nrow(schedule_analysis_data) == 20239,
+  !anyDuplicated(schedule_analysis_data$game_id),
+  all(is.finite(schedule_analysis_data$quality_difference)),
+  all(is.finite(schedule_analysis_data$adaptive_home_advantage)),
+  all(schedule_analysis_data$season <= 2022)
+)
+```
+
+### 7.1C Scheduling Variable Preparation
+
+```{r scheduling-variable-preparation}
+schedule_rest_category <- function(rest_days) {
+  factor(
+    case_when(
+      is.na(rest_days) ~ NA_character_,
+      rest_days == 0 ~ "0 days",
+      rest_days == 1 ~ "1 day",
+      rest_days == 2 ~ "2 days",
+      rest_days >= 3 ~ "3+ days"
+    ),
+    levels = c("1 day", "0 days", "2 days", "3+ days")
+  )
+}
+
+schedule_analysis_data <- schedule_analysis_data |>
+  mutate(
+    home_rest_category = schedule_rest_category(rest_days),
+    away_rest_category = schedule_rest_category(opp_rest_days),
+
+    travel_distance_1000mi = travel_distance_miles / 1000,
+    opp_travel_distance_1000mi = opp_travel_distance_miles / 1000,
+    opp_distance_from_home_1000mi = opp_distance_from_home_miles / 1000,
+
+    travel_fatigue_hl2_1000mi = travel_fatigue_hl2 / 1000,
+    opp_travel_fatigue_hl2_1000mi = opp_travel_fatigue_hl2 / 1000,
+
+    expected_player_minutes_7d_10 =
+      team_expected_player_minutes_7d / 10,
+
+    opp_expected_player_minutes_7d_10 =
+      opp_team_expected_player_minutes_7d / 10,
+
+    season_factor = factor(season),
+    home_franchise = factor(team_id),
+    away_franchise = factor(opponent_id),
+
+    quality_residual = point_margin - quality_expected_margin
+  )
+
+schedule_feature_groups <- schedule_baseline_groups
+
+schedule_core_groups <- schedule_feature_groups[
+  c("Recovery", "Congestion")
+]
+
+schedule_extended_groups <- schedule_feature_groups[
+  setdiff(
+    names(schedule_feature_groups),
+    c("Player_workload", "Rotation")
+  )
+]
+
+schedule_core_features <- unique(
+  unlist(schedule_core_groups, use.names = FALSE)
+)
+
+schedule_extended_features <- unique(
+  unlist(schedule_extended_groups, use.names = FALSE)
+)
+
+schedule_all_features <- unique(
+  unlist(schedule_feature_groups, use.names = FALSE)
+)
+
+schedule_required_columns <- unique(c(
+  "game_id", "season", "game_date", "partition",
+  "point_margin", "win", "quality_difference",
+  "adaptive_home_advantage", "quality_expected_margin",
+  schedule_all_features
+))
+
+schedule_missing_columns <- setdiff(
+  schedule_required_columns,
+  names(schedule_analysis_data)
+)
+
+if (length(schedule_missing_columns) > 0) {
+  print(schedule_missing_columns)
+}
+
+stopifnot(length(schedule_missing_columns) == 0)
+
+schedule_feature_inventory <- imap_dfr(
+  schedule_feature_groups,
+  function(features, group_name) {
+    tibble(
+      group = group_name,
+      feature = features
+    )
+  }
+)
+
+knitr::kable(schedule_feature_inventory)
+```
+
+### 7.1D Common Analysis Populations
+
+```{r scheduling-common-populations}
+schedule_complete_population <- function(data, features) {
+  required <- c(
+    "point_margin",
+    "quality_difference",
+    "adaptive_home_advantage",
+    features
+  )
+
+  data[complete.cases(data[, required]), , drop = FALSE]
+}
+
+schedule_analysis_populations <- list(
+  Quality = schedule_analysis_data,
+
+  Core = schedule_complete_population(
+    schedule_analysis_data,
+    schedule_core_features
+  ),
+
+  Extended = schedule_complete_population(
+    schedule_analysis_data,
+    schedule_extended_features
+  ),
+
+  Full = schedule_complete_population(
+    schedule_analysis_data,
+    schedule_all_features
+  )
+)
+
+schedule_population_coverage <- imap_dfr(
+  schedule_analysis_populations,
+  function(data, population_name) {
+    data |>
+      group_by(partition) |>
+      summarise(
+        games = n(),
+        seasons = n_distinct(season),
+        mean_margin = mean(point_margin),
+        margin_sd = sd(point_margin),
+        .groups = "drop"
+      ) |>
+      mutate(population = population_name, .before = 1)
+  }
+) |>
+  group_by(partition) |>
+  mutate(
+    coverage = games / games[population == "Quality"]
+  ) |>
+  ungroup()
+
+knitr::kable(schedule_population_coverage, digits = 5)
+
+schedule_primary_data <- schedule_analysis_populations$Extended
+
+schedule_train <- schedule_primary_data |>
+  filter(partition == "training")
+
+schedule_validation <- schedule_primary_data |>
+  filter(partition == "validation")
+
+schedule_feature_coverage <- map_dfr(
+  schedule_all_features,
+  function(feature) {
+    tibble(
+      feature = feature,
+      training_missing = sum(is.na(
+        schedule_analysis_data[[feature]][
+          schedule_analysis_data$partition == "training"
+        ]
+      )),
+      validation_missing = sum(is.na(
+        schedule_analysis_data[[feature]][
+          schedule_analysis_data$partition == "validation"
+        ]
+      ))
+    )
+  }
+)
+
+knitr::kable(schedule_feature_coverage)
+
+stopifnot(
+  nrow(schedule_train) > 0,
+  nrow(schedule_validation) > 0,
+  !anyDuplicated(schedule_train$game_id),
+  !anyDuplicated(schedule_validation$game_id),
+  length(intersect(
+    schedule_train$game_id,
+    schedule_validation$game_id
+  )) == 0,
+  all(schedule_train$season <= 2020),
+  all(schedule_validation$season %in% 2021:2022)
+)
+```
+
+### 7.1E Quality-Control Diagnostics and Persistence
+
+```{r scheduling-population-validation}
+schedule_quality_summary <- schedule_analysis_data |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    quality_margin_correlation = cor(
+      quality_difference, point_margin
+    ),
+    expected_margin_correlation = cor(
+      quality_expected_margin, point_margin
+    ),
+    mean_residual = mean(quality_residual),
+    residual_sd = sd(quality_residual),
+    MAE = mean(abs(quality_residual)),
+    RMSE = sqrt(mean(quality_residual^2)),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_quality_summary, digits = 6)
+
+schedule_analysis_data |>
+  filter(partition == "training") |>
+  ggplot(aes(quality_expected_margin, point_margin)) +
+  geom_point(alpha = 0.07, size = 0.6) +
+  geom_abline(
+    intercept = 0, slope = 1,
+    linetype = "dashed", color = "gray50"
+  ) +
+  geom_smooth(
+    method = "lm", formula = y ~ x,
+    color = "#2166AC"
+  ) +
+  labs(
+    title = "Dynamic Quality Expectations and Observed Performance",
+    subtitle = "Training seasons, 2006–2020",
+    x = "Pregame expected home margin",
+    y = "Observed home margin"
+  )
+
+schedule_population_checks <- tibble(
+  check = c(
+    "Complete regular-season analysis population",
+    "Unique game observations",
+    "Complete primary quality estimates",
+    "Complete recovery-adjusted quality estimates",
+    "Complete extended quality estimates",
+    "Dynamic quality decomposition",
+    "All required scheduling features available",
+    "Primary complete-case population valid",
+    "Temporal partitions separated",
+    "Historical replay excluded",
+    "Final test seasons excluded"
+  ),
+  passed = c(
+    nrow(schedule_analysis_data) == 20239,
+
+    !anyDuplicated(schedule_analysis_data$game_id),
+
+    all(is.finite(schedule_analysis_data$quality_difference)),
+
+    all(is.finite(
+      schedule_analysis_data$recovery_quality_difference
+    )),
+
+    all(is.finite(
+      schedule_analysis_data$extended_quality_difference
+    )),
+
+    max(abs(
+      schedule_analysis_data$quality_expected_margin -
+        schedule_analysis_data$quality_difference -
+        schedule_analysis_data$adaptive_home_advantage
+    )) < 1e-8,
+
+    length(schedule_missing_columns) == 0,
+
+    all(complete.cases(
+      schedule_primary_data[, schedule_extended_features]
+    )),
+
+    length(intersect(
+      schedule_train$game_id,
+      schedule_validation$game_id
+    )) == 0,
+
+    !any(as.character(schedule_analysis_data$game_id) ==
+           "271219001"),
+
+    all(schedule_analysis_data$season <= 2022)
+  )
+)
+
+knitr::kable(schedule_population_checks)
+stopifnot(all(schedule_population_checks$passed))
+
+saveRDS(
+  list(
+    analysis_data = schedule_analysis_data,
+    populations = schedule_analysis_populations,
+    feature_groups = schedule_feature_groups,
+    population_coverage = schedule_population_coverage,
+    quality_summary = schedule_quality_summary,
+    validation = schedule_population_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_analysis_population.rds"
+  )
+)
+
+cat(sprintf(
+  "SCHEDULING POPULATION VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_population_checks$passed),
+  nrow(schedule_population_checks)
+))
+
+cat("ANALYSIS POPULATION CHECKPOINT: SAVED\n")
+```
+
+
+
+
+
+## 7.2 Dynamic Quality-Adjusted Regression
+
+### 7.2A Nested Model Specifications
+
+```{r scheduling-regression-specifications}
+schedule_quality_terms <- c(
+  "quality_difference",
+  "adaptive_home_advantage"
+)
+
+schedule_group_terms <- function(groups) {
+  unique(unlist(
+    schedule_feature_groups[groups],
+    use.names = FALSE
+  ))
+}
+
+schedule_model_terms <- list(
+
+  D0 = schedule_quality_terms,
+
+  D1 = c(
+    schedule_quality_terms,
+    "season_factor"
+  ),
+
+  D2 = c(
+    schedule_quality_terms,
+    "season_factor",
+    schedule_group_terms("Recovery")
+  ),
+
+  D3 = c(
+    schedule_quality_terms,
+    "season_factor",
+    schedule_group_terms(c("Recovery", "Congestion"))
+  ),
+
+  D4 = c(
+    schedule_quality_terms,
+    "season_factor",
+    schedule_extended_features
+  )
+)
+
+schedule_model_descriptions <- c(
+  D0 = "Dynamic quality and home advantage",
+  D1 = "Season-adjusted dynamic quality",
+  D2 = "Recovery adjustment",
+  D3 = "Recovery and congestion",
+  D4 = "Extended scheduling adjustment"
+)
+
+schedule_model_formulas <- map(
+  schedule_model_terms,
+  function(terms) {
+    reformulate(terms, response = "point_margin")
+  }
+)
+
+schedule_regression_registry <- imap_dfr(
+  schedule_model_formulas,
+  function(formula, model) {
+    tibble(
+      model = model,
+      description = schedule_model_descriptions[[model]],
+      terms = length(attr(terms(formula), "term.labels")),
+      formula = paste(deparse(formula), collapse = " ")
+    )
+  }
+)
+
+knitr::kable(
+  schedule_regression_registry |>
+    select(-formula)
+)
+
+stopifnot(
+  nrow(schedule_train) == 17601,
+  all(map_lgl(
+    seq_len(length(schedule_model_terms) - 1),
+    function(i) {
+      all(schedule_model_terms[[i]] %in%
+            schedule_model_terms[[i + 1]])
+    }
+  ))
+)
+```
+
+### 7.2B Model Estimation and Explanatory Performance
+
+```{r scheduling-nested-regressions}
+schedule_regression_models <- map(
+  schedule_model_formulas,
+  function(formula) {
+    lm(
+      formula,
+      data = schedule_train,
+      na.action = na.fail
+    )
+  }
+)
+
+schedule_regression_metrics <- function(model) {
+
+  model_summary <- summary(model)
+  errors <- residuals(model)
+
+  tibble(
+    games = nobs(model),
+    parameters = model$rank,
+    RSS = sum(errors^2),
+    MAE = mean(abs(errors)),
+    RMSE = sqrt(mean(errors^2)),
+    R_squared = model_summary$r.squared,
+    adjusted_R_squared = model_summary$adj.r.squared,
+    residual_sd = model_summary$sigma,
+    AIC = AIC(model),
+    BIC = BIC(model)
+  )
+}
+
+schedule_regression_performance <- imap_dfr(
+  schedule_regression_models,
+  function(model, model_id) {
+    schedule_regression_metrics(model) |>
+      mutate(
+        model = model_id,
+        description = schedule_model_descriptions[[model_id]],
+        .before = 1
+      )
+  }
+)
+
+knitr::kable(
+  schedule_regression_performance |>
+    select(model, games, parameters, MAE, RMSE,
+           R_squared, adjusted_R_squared, AIC, BIC),
+  digits = 6
+)
+
+stopifnot(
+  all(map_int(schedule_regression_models, nobs) == 17601),
+  all(map_lgl(
+    schedule_regression_models,
+    function(model) !anyNA(coef(model))
+  )),
+  all(diff(schedule_regression_performance$RSS) <= 1e-8)
+)
+```
+
+### 7.2C Incremental Explanatory Contributions
+
+```{r scheduling-incremental-contributions}
+schedule_nested_comparisons <- tribble(
+  ~reduced, ~expanded, ~contribution,
+  "D0", "D1", "Season effects",
+  "D1", "D2", "Recovery",
+  "D2", "D3", "Congestion",
+  "D3", "D4", "Travel, circadian and fatigue",
+  "D1", "D3", "Core scheduling",
+  "D1", "D4", "All scheduling"
+)
+
+schedule_incremental_results <- pmap_dfr(
+  schedule_nested_comparisons,
+  function(reduced, expanded, contribution) {
+
+    m0 <- schedule_regression_models[[reduced]]
+    m1 <- schedule_regression_models[[expanded]]
+
+    rss0 <- deviance(m0)
+    rss1 <- deviance(m1)
+
+    comparison <- anova(m0, m1)
+
+    tibble(
+      reduced = reduced,
+      expanded = expanded,
+      contribution = contribution,
+      added_parameters = m1$rank - m0$rank,
+      RSS_reduction = rss0 - rss1,
+      partial_R_squared = (rss0 - rss1) / rss0,
+      R_squared_increase =
+        summary(m1)$r.squared - summary(m0)$r.squared,
+      RMSE_reduction =
+        sqrt(mean(residuals(m0)^2)) -
+        sqrt(mean(residuals(m1)^2)),
+      conventional_F = comparison$F[2],
+      conventional_p = comparison[["Pr(>F)"]][2]
+    )
+  }
+)
+
+knitr::kable(schedule_incremental_results, digits = 7)
+
+schedule_incremental_results |>
+  filter(
+    contribution %in% c(
+      "Recovery",
+      "Congestion",
+      "Travel, circadian and fatigue"
+    )
+  ) |>
+  ggplot(aes(
+    partial_R_squared * 100,
+    reorder(contribution, partial_R_squared)
+  )) +
+  geom_col(fill = "#2166AC", width = 0.6) +
+  labs(
+    title = "Incremental Explanatory Contribution of Scheduling",
+    subtitle = "Common training population: 17,601 games",
+    x = "Partial R-squared (%)",
+    y = NULL
+  )
+```
+
+### 7.2D Offset-Based Regression
+
+```{r scheduling-offset-regressions}
+schedule_offset_terms <- map(
+  schedule_model_terms,
+  function(terms) {
+    c(
+      setdiff(terms, schedule_quality_terms),
+      "offset(quality_expected_margin)"
+    )
+  }
+)
+
+schedule_offset_formulas <- map(
+  schedule_offset_terms,
+  function(terms) {
+    reformulate(terms, response = "point_margin")
+  }
+)
+
+schedule_offset_models <- map(
+  schedule_offset_formulas,
+  function(formula) {
+    lm(
+      formula,
+      data = schedule_train,
+      na.action = na.fail
+    )
+  }
+)
+
+schedule_offset_performance <- imap_dfr(
+  schedule_offset_models,
+  function(model, model_id) {
+    schedule_regression_metrics(model) |>
+      mutate(model = model_id, .before = 1)
+  }
+)
+
+schedule_specification_comparison <- bind_rows(
+  schedule_regression_performance |>
+    mutate(specification = "Calibrated", .before = 1),
+
+  schedule_offset_performance |>
+    mutate(specification = "Offset", .before = 1)
+) |>
+  select(
+    specification, model, games, parameters,
+    MAE, RMSE, R_squared, adjusted_R_squared,
+    AIC, BIC
+  ) |>
+  arrange(model, specification)
+
+knitr::kable(schedule_specification_comparison, digits = 6)
+
+schedule_quality_coefficients <- imap_dfr(
+  schedule_regression_models,
+  function(model, model_id) {
+    broom::tidy(model) |>
+      filter(term %in% schedule_quality_terms) |>
+      mutate(model = model_id, .before = 1)
+  }
+)
+
+knitr::kable(schedule_quality_coefficients, digits = 6)
+```
+
+### 7.2E Scheduling Coefficient Stability
+
+```{r scheduling-coefficient-stability}
+schedule_coefficient_table <- bind_rows(
+
+  imap_dfr(
+    schedule_regression_models,
+    function(model, model_id) {
+      broom::tidy(model) |>
+        mutate(
+          model = model_id,
+          specification = "Calibrated",
+          .before = 1
+        )
+    }
+  ),
+
+  imap_dfr(
+    schedule_offset_models,
+    function(model, model_id) {
+      broom::tidy(model) |>
+        mutate(
+          model = model_id,
+          specification = "Offset",
+          .before = 1
+        )
+    }
+  )
+)
+
+schedule_recovery_coefficients <- schedule_coefficient_table |>
+  filter(
+    model %in% c("D2", "D3", "D4"),
+    grepl("^(home|away)_rest_category", term)
+  ) |>
+  select(model, specification, term, estimate, std.error)
+
+knitr::kable(schedule_recovery_coefficients, digits = 6)
+
+schedule_coefficient_stability <- schedule_coefficient_table |>
+  filter(
+    model == "D4",
+    !term %in% c("(Intercept)", schedule_quality_terms),
+    !grepl("^season_factor", term)
+  ) |>
+  select(specification, term, estimate) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = estimate
+  ) |>
+  mutate(
+    absolute_difference = abs(Calibrated - Offset),
+    sign_agreement = sign(Calibrated) == sign(Offset)
+  ) |>
+  arrange(desc(absolute_difference))
+
+knitr::kable(schedule_coefficient_stability, digits = 6)
+
+schedule_recovery_coefficients |>
+  filter(specification == "Calibrated") |>
+  mutate(
+    team = if_else(
+      grepl("^home", term), "Home", "Away"
+    ),
+    rest = sub("^(home|away)_rest_category", "", term)
+  ) |>
+  ggplot(aes(
+    rest, estimate,
+    color = model, group = model
+  )) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_point(
+    position = position_dodge(width = 0.4),
+    size = 2.5
+  ) +
+  facet_wrap(~ team) +
+  labs(
+    title = "Recovery Coefficient Stability Across Specifications",
+    subtitle = "Reference category: one day of rest",
+    x = "Rest category",
+    y = "Estimated change in home scoring margin",
+    color = "Model"
+  )
+```
+
+### 7.2F Regression Validation and Checkpoint
+
+```{r scheduling-regression-checkpoint}
+schedule_regression_checks <- tibble(
+  check = c(
+    "Five calibrated models estimated",
+    "Five offset models estimated",
+    "Identical calibrated estimation populations",
+    "Identical offset estimation populations",
+    "Full-rank calibrated models",
+    "Full-rank offset models",
+    "Nested calibrated RSS nonincreasing",
+    "Nested offset RSS nonincreasing",
+    "Finite coefficient estimates",
+    "Training-only estimation"
+  ),
+
+  passed = c(
+    length(schedule_regression_models) == 5,
+
+    length(schedule_offset_models) == 5,
+
+    all(map_int(
+      schedule_regression_models, nobs
+    ) == nrow(schedule_train)),
+
+    all(map_int(
+      schedule_offset_models, nobs
+    ) == nrow(schedule_train)),
+
+    all(map_lgl(
+      schedule_regression_models,
+      function(m) !anyNA(coef(m))
+    )),
+
+    all(map_lgl(
+      schedule_offset_models,
+      function(m) !anyNA(coef(m))
+    )),
+
+    all(diff(schedule_regression_performance$RSS) <= 1e-8),
+
+    all(diff(schedule_offset_performance$RSS) <= 1e-8),
+
+    all(is.finite(schedule_coefficient_table$estimate)),
+
+    all(schedule_train$season <= 2020)
+  )
+)
+
+knitr::kable(schedule_regression_checks)
+
+stopifnot(all(schedule_regression_checks$passed))
+
+saveRDS(
+  list(
+    registry = schedule_regression_registry,
+    calibrated_models = schedule_regression_models,
+    offset_models = schedule_offset_models,
+    performance = schedule_regression_performance,
+    offset_performance = schedule_offset_performance,
+    incremental_results = schedule_incremental_results,
+    coefficient_table = schedule_coefficient_table,
+    coefficient_stability = schedule_coefficient_stability,
+    validation = schedule_regression_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_nested_regressions.rds"
+  )
+)
+
+cat(sprintf(
+  "SCHEDULING REGRESSION VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_regression_checks$passed),
+  nrow(schedule_regression_checks)
+))
+
+cat("NESTED REGRESSION CHECKPOINT: SAVED\n")
+```
+
+## 7.3 Formal Statistical Significance
+
+### 7.3A Comparable Explained Variation
+
+```{r scheduling-comparable-r-squared}
+schedule_total_variation <- sum(
+  (schedule_train$point_margin -
+     mean(schedule_train$point_margin))^2
+)
+
+schedule_common_r_squared <- bind_rows(
+  schedule_regression_performance |>
+    mutate(specification = "Calibrated"),
+  schedule_offset_performance |>
+    mutate(specification = "Offset")
+) |>
+  mutate(
+    conventional_R_squared = R_squared,
+    comparable_R_squared = 1 - RSS / schedule_total_variation
+  ) |>
+  select(
+    specification, model, games,
+    conventional_R_squared,
+    comparable_R_squared, RMSE, AIC, BIC
+  ) |>
+  arrange(model, specification)
+
+knitr::kable(schedule_common_r_squared, digits = 7)
+```
+
+### 7.3B Calendar HAC Covariance Estimation
+
+```{r scheduling-calendar-hac}
+schedule_calendar_hac <- function(
+    model, dates, seasons, bandwidth = 14) {
+
+  X <- model.matrix(model)
+  e <- residuals(model)
+
+  stopifnot(
+    nrow(X) == length(dates),
+    length(dates) == length(seasons),
+    !anyNA(dates),
+    !anyNA(seasons),
+    bandwidth >= 0
+  )
+
+  scores <- X * as.numeric(e)
+  p <- ncol(X)
+
+  meat <- matrix(0, p, p)
+
+  for (s in unique(seasons)) {
+
+    idx <- which(seasons == s)
+    season_dates <- as.Date(dates[idx])
+
+    daily_scores <- rowsum(
+      scores[idx, , drop = FALSE],
+      group = as.integer(season_dates),
+      reorder = TRUE
+    )
+
+    full_calendar <- seq(
+      min(as.integer(season_dates)),
+      max(as.integer(season_dates))
+    )
+
+    daily_matrix <- matrix(
+      0,
+      nrow = length(full_calendar),
+      ncol = p
+    )
+
+    daily_matrix[
+      match(as.integer(rownames(daily_scores)), full_calendar),
+    ] <- daily_scores
+
+    meat <- meat + crossprod(daily_matrix)
+
+    max_lag <- min(
+      bandwidth,
+      nrow(daily_matrix) - 1
+    )
+
+    if (max_lag > 0) {
+
+      for (lag in seq_len(max_lag)) {
+
+        weight <- 1 - lag / (bandwidth + 1)
+        n_days <- nrow(daily_matrix)
+
+        cross_lag <- crossprod(
+          daily_matrix[(lag + 1):n_days, , drop = FALSE],
+          daily_matrix[seq_len(n_days - lag), , drop = FALSE]
+        )
+
+        meat <- meat +
+          weight * (cross_lag + t(cross_lag))
+      }
+    }
+  }
+
+  bread <- chol2inv(chol(crossprod(X)))
+
+  V <- bread %*% meat %*% bread
+
+  V <- V * nrow(X) / (nrow(X) - model$rank)
+
+  V <- (V + t(V)) / 2
+
+  dimnames(V) <- list(colnames(X), colnames(X))
+
+  V
+}
+
+schedule_hac_bandwidths <- c(7, 14, 28)
+
+schedule_hac_covariances <- setNames(
+  map(
+    schedule_hac_bandwidths,
+    function(bandwidth) {
+      map(
+        schedule_regression_models,
+        schedule_calendar_hac,
+        dates = schedule_train$game_date,
+        seasons = schedule_train$season,
+        bandwidth = bandwidth
+      )
+    }
+  ),
+  as.character(schedule_hac_bandwidths)
+)
+
+schedule_hac_checks <- imap_dfr(
+  schedule_hac_covariances,
+  function(models, bandwidth) {
+    imap_dfr(models, function(V, model) {
+      tibble(
+        model = model,
+        bandwidth = as.integer(bandwidth),
+        symmetric = isSymmetric(V),
+        finite = all(is.finite(V)),
+        positive_variances = all(diag(V) > 0),
+        minimum_eigenvalue = min(eigen(
+          V, symmetric = TRUE, only.values = TRUE
+        )$values)
+      )
+    })
+  }
+)
+
+stopifnot(
+  all(schedule_hac_checks$symmetric),
+  all(schedule_hac_checks$finite),
+  all(schedule_hac_checks$positive_variances),
+  all(schedule_hac_checks$minimum_eigenvalue > -1e-8)
+)
+
+knitr::kable(schedule_hac_checks, digits = 8)
+```
+
+### 7.3C Robust Joint Hypothesis Tests
+
+```{r scheduling-robust-wald-tests}
+schedule_joint_wald <- function(model, V, coefficients) {
+
+  b <- coef(model)[coefficients]
+  covariance <- V[coefficients, coefficients, drop = FALSE]
+
+  statistic <- as.numeric(
+    crossprod(b, solve(covariance, b))
+  )
+
+  df <- length(b)
+
+  tibble(
+    restrictions = df,
+    wald_statistic = statistic,
+    p_value = pchisq(
+      statistic, df = df, lower.tail = FALSE
+    )
+  )
+}
+
+schedule_omnibus_hac <- map_dfr(
+  schedule_hac_bandwidths,
+  function(bandwidth) {
+
+    pmap_dfr(
+      schedule_nested_comparisons,
+      function(reduced, expanded, contribution) {
+
+        m0 <- schedule_regression_models[[reduced]]
+        m1 <- schedule_regression_models[[expanded]]
+
+        restrictions <- setdiff(
+          names(coef(m1)),
+          names(coef(m0))
+        )
+
+        V <- schedule_hac_covariances[[as.character(bandwidth)]][[expanded]]
+
+        schedule_joint_wald(
+          m1, V, restrictions
+        ) |>
+          mutate(
+            reduced = reduced,
+            expanded = expanded,
+            contribution = contribution,
+            bandwidth = bandwidth,
+            .before = 1
+          )
+      }
+    )
+  }
+)
+
+schedule_omnibus_hac <- schedule_omnibus_hac |>
+  group_by(bandwidth) |>
+  mutate(
+    p_Holm = p.adjust(p_value, method = "holm")
+  ) |>
+  ungroup()
+
+knitr::kable(
+  schedule_omnibus_hac |>
+    filter(bandwidth == 14),
+  digits = 7
+)
+```
+
+### 7.3D Conditional Scheduling Group Tests
+
+```{r scheduling-conditional-group-tests}
+schedule_team_groups <- names(schedule_extended_groups)
+
+schedule_drop_models <- setNames(
+  map(
+    schedule_team_groups,
+    function(group) {
+
+      retained <- setdiff(
+        schedule_model_terms$D4,
+        schedule_extended_groups[[group]]
+      )
+
+      lm(
+        reformulate(retained, response = "point_margin"),
+        data = schedule_train,
+        na.action = na.fail
+      )
+    }
+  ),
+  schedule_team_groups
+)
+
+schedule_drop_one_hac <- map_dfr(
+  schedule_hac_bandwidths,
+  function(bandwidth) {
+
+    imap_dfr(
+      schedule_drop_models,
+      function(reduced_model, group) {
+
+        full_model <- schedule_regression_models$D4
+
+        restrictions <- setdiff(
+          names(coef(full_model)),
+          names(coef(reduced_model))
+        )
+
+        V <- schedule_hac_covariances[[as.character(bandwidth)]]$D4
+
+        schedule_joint_wald(
+          full_model, V, restrictions
+        ) |>
+          mutate(
+            group = group,
+            bandwidth = bandwidth,
+            partial_R_squared =
+              (deviance(reduced_model) -
+                 deviance(full_model)) /
+              deviance(reduced_model),
+            .before = 1
+          )
+      }
+    )
+  }
+) |>
+  group_by(bandwidth) |>
+  mutate(
+    p_Holm = p.adjust(p_value, method = "holm")
+  ) |>
+  ungroup()
+
+knitr::kable(
+  schedule_drop_one_hac |>
+    filter(bandwidth == 14) |>
+    arrange(p_Holm),
+  digits = 7
+)
+```
+
+### 7.3E Restricted Season-Level Wild Bootstrap
+
+```{r scheduling-wild-bootstrap-engine}
+schedule_wild_bootstrap <- function(
+    reduced_model, expanded_model, seasons,
+    repetitions = 1999, seed = 534) {
+
+  X0 <- model.matrix(reduced_model)
+  X1 <- model.matrix(expanded_model)
+
+  n <- nrow(X1)
+  p0 <- reduced_model$rank
+  p1 <- expanded_model$rank
+
+  stopifnot(
+    nrow(X0) == n,
+    length(seasons) == n,
+    p1 > p0
+  )
+
+  Q0 <- qr.Q(qr(X0))
+  Q1 <- qr.Q(qr(X1))
+
+  season_ids <- match(seasons, unique(seasons))
+  G <- length(unique(seasons))
+
+  restricted_residuals <- residuals(reduced_model)
+
+  residual_matrix <- matrix(0, n, G)
+
+  residual_matrix[
+    cbind(seq_len(n), season_ids)
+  ] <- restricted_residuals
+
+  projected0 <- crossprod(Q0, residual_matrix)
+  projected1 <- crossprod(Q1, residual_matrix)
+
+  residual_crossprod <- crossprod(residual_matrix)
+
+  rss0_matrix <- residual_crossprod -
+    crossprod(projected0)
+
+  rss1_matrix <- residual_crossprod -
+    crossprod(projected1)
+
+  set.seed(seed)
+
+  weights <- matrix(
+    sample(
+      c(-1, 1),
+      G * repetitions,
+      replace = TRUE
+    ),
+    nrow = G
+  )
+
+  bootstrap_rss0 <- colSums(
+    weights * (rss0_matrix %*% weights)
+  )
+
+  bootstrap_rss1 <- colSums(
+    weights * (rss1_matrix %*% weights)
+  )
+
+  bootstrap_F <- pmax(
+    0,
+    (bootstrap_rss0 - bootstrap_rss1) / (p1 - p0)
+  ) / (bootstrap_rss1 / (n - p1))
+
+  observed_F <- (
+    (deviance(reduced_model) -
+       deviance(expanded_model)) / (p1 - p0)
+  ) / (deviance(expanded_model) / (n - p1))
+
+  tibble(
+    games = n,
+    seasons = G,
+    restrictions = p1 - p0,
+    repetitions = repetitions,
+    observed_F = observed_F,
+    bootstrap_p = (
+      1 + sum(bootstrap_F >= observed_F)
+    ) / (repetitions + 1)
+  )
+}
+```
+
+### 7.3F Bootstrap Omnibus and Conditional Tests
+
+```{r scheduling-wild-bootstrap-tests}
+schedule_bootstrap_start <- proc.time()[["elapsed"]]
+
+schedule_omnibus_bootstrap <- pmap_dfr(
+  schedule_nested_comparisons,
+  function(reduced, expanded, contribution) {
+
+    schedule_wild_bootstrap(
+      schedule_regression_models[[reduced]],
+      schedule_regression_models[[expanded]],
+      schedule_train$season
+    ) |>
+      mutate(
+        reduced = reduced,
+        expanded = expanded,
+        contribution = contribution,
+        .before = 1
+      )
+  }
+) |>
+  mutate(
+    bootstrap_p_Holm = p.adjust(
+      bootstrap_p, method = "holm"
+    )
+  )
+
+schedule_drop_one_bootstrap <- imap_dfr(
+  schedule_drop_models,
+  function(reduced_model, group) {
+
+    schedule_wild_bootstrap(
+      reduced_model,
+      schedule_regression_models$D4,
+      schedule_train$season
+    ) |>
+      mutate(group = group, .before = 1)
+  }
+) |>
+  mutate(
+    bootstrap_p_Holm = p.adjust(
+      bootstrap_p, method = "holm"
+    )
+  )
+
+cat(
+  "Bootstrap elapsed seconds:",
+  round(proc.time()[["elapsed"]] -
+          schedule_bootstrap_start, 2),
+  "\n"
+)
+
+schedule_omnibus_inference <- schedule_omnibus_hac |>
+  filter(bandwidth == 14) |>
+  select(
+    reduced, expanded, contribution,
+    restrictions, wald_statistic,
+    HAC_p = p_value,
+    HAC_p_Holm = p_Holm
+  ) |>
+  left_join(
+    schedule_omnibus_bootstrap |>
+      select(
+        reduced, expanded,
+        bootstrap_p, bootstrap_p_Holm
+      ),
+    by = c("reduced", "expanded")
+  ) |>
+  left_join(
+    schedule_incremental_results |>
+      select(reduced, expanded, partial_R_squared),
+    by = c("reduced", "expanded")
+  )
+
+schedule_conditional_inference <- schedule_drop_one_hac |>
+  filter(bandwidth == 14) |>
+  select(
+    group, restrictions,
+    partial_R_squared,
+    HAC_p = p_value,
+    HAC_p_Holm = p_Holm
+  ) |>
+  left_join(
+    schedule_drop_one_bootstrap |>
+      select(group, bootstrap_p, bootstrap_p_Holm),
+    by = "group"
+  ) |>
+  mutate(
+    significant_both =
+      HAC_p_Holm < 0.05 &
+      bootstrap_p_Holm < 0.05
+  ) |>
+  arrange(HAC_p_Holm)
+
+knitr::kable(schedule_omnibus_inference, digits = 7)
+knitr::kable(schedule_conditional_inference, digits = 7)
+```
+
+### 7.3G Robust Coefficients and Planned Contrasts
+
+```{r scheduling-robust-coefficients}
+schedule_robust_coefficients <- map_dfr(
+  schedule_hac_bandwidths,
+  function(bandwidth) {
+
+    imap_dfr(
+      schedule_regression_models[c("D2", "D3", "D4")],
+      function(model, model_id) {
+
+        b <- coef(model)
+
+        V <- schedule_hac_covariances[[as.character(bandwidth)]][[model_id]]
+
+        se <- sqrt(diag(V))
+
+        tibble(
+          model = model_id,
+          bandwidth = bandwidth,
+          term = names(b),
+          estimate = unname(b),
+          robust_se = unname(se),
+          lower = estimate - qnorm(0.975) * robust_se,
+          upper = estimate + qnorm(0.975) * robust_se,
+          p_value = 2 * pnorm(
+            -abs(estimate / robust_se)
+          )
+        )
+      }
+    )
+  }
+)
+
+schedule_robust_contrast <- function(
+    model, V, contrast, label) {
+
+  b <- coef(model)
+
+  stopifnot(all(names(contrast) %in% names(b)))
+
+  L <- setNames(numeric(length(b)), names(b))
+  L[names(contrast)] <- contrast
+
+  estimate <- sum(L * b)
+  se <- sqrt(as.numeric(crossprod(L, V %*% L)))
+
+  tibble(
+    contrast = label,
+    estimate = estimate,
+    robust_se = se,
+    lower = estimate - qnorm(0.975) * se,
+    upper = estimate + qnorm(0.975) * se,
+    p_value = 2 * pnorm(-abs(estimate / se))
+  )
+}
+
+schedule_planned_contrasts <- list(
+
+  "Home B2B penalty" = c(
+    "home_rest_category0 days" = 1
+  ),
+
+  "Away B2B penalty" = c(
+    "away_rest_category0 days" = -1
+  ),
+
+  "B2B disadvantage reversal" = c(
+    "home_rest_category0 days" = -1,
+    "away_rest_category0 days" = 1
+  ),
+
+  "Home versus away B2B penalty difference" = c(
+    "home_rest_category0 days" = 1,
+    "away_rest_category0 days" = 1
+  ),
+
+  "Home clock advance versus delay" = c(
+    "clock_advance_hours" = 1,
+    "clock_delay_hours" = -1
+  ),
+
+  "Away clock advance versus delay" = c(
+    "opp_clock_advance_hours" = -1,
+    "opp_clock_delay_hours" = 1
+  )
+)
+
+schedule_contrast_results <- map_dfr(
+  schedule_hac_bandwidths,
+  function(bandwidth) {
+
+    V <- schedule_hac_covariances[[as.character(bandwidth)]]$D4
+
+    imap_dfr(
+      schedule_planned_contrasts,
+      function(contrast, label) {
+
+        schedule_robust_contrast(
+          schedule_regression_models$D4,
+          V,
+          contrast,
+          label
+        ) |>
+          mutate(bandwidth = bandwidth, .before = 1)
+      }
+    )
+  }
+) |>
+  group_by(bandwidth) |>
+  mutate(
+    p_Holm = p.adjust(p_value, method = "holm")
+  ) |>
+  ungroup()
+
+knitr::kable(
+  schedule_contrast_results |>
+    filter(bandwidth == 14),
+  digits = 7
+)
+
+schedule_contrast_results |>
+  filter(bandwidth == 14) |>
+  mutate(
+    contrast = reorder(contrast, estimate),
+    significant = p_Holm < 0.05
+  ) |>
+  ggplot(aes(
+    estimate, contrast, color = significant
+  )) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper),
+    orientation = "y",
+    width = 0.15
+  ) +
+  geom_point(size = 2.8) +
+  scale_color_manual(
+    values = c("TRUE" = "#2166AC", "FALSE" = "gray55"),
+    labels = c("TRUE" = "Yes", "FALSE" = "No")
+  ) +
+  labs(
+    title = "Robust Scheduling Effect Contrasts",
+    subtitle = "D4 model, 14-day calendar HAC covariance",
+    x = "Estimated scoring-margin effect (points)",
+    y = NULL,
+    color = "Holm significant"
+  )
+```
+
+### 7.3H Bandwidth and Specification Sensitivity
+
+```{r scheduling-inference-sensitivity}
+schedule_bandwidth_sensitivity <- schedule_drop_one_hac |>
+  select(group, bandwidth, p_Holm) |>
+  pivot_wider(
+    names_from = bandwidth,
+    values_from = p_Holm,
+    names_prefix = "HAC_"
+  ) |>
+  left_join(
+    schedule_drop_one_bootstrap |>
+      select(group, bootstrap_p_Holm),
+    by = "group"
+  ) |>
+  mutate(
+    significant_all_HAC =
+      HAC_7 < 0.05 &
+      HAC_14 < 0.05 &
+      HAC_28 < 0.05,
+
+    significant_all_methods =
+      significant_all_HAC &
+      bootstrap_p_Holm < 0.05
+  )
+
+schedule_offset_hac <- schedule_calendar_hac(
+  schedule_offset_models$D4,
+  dates = schedule_train$game_date,
+  seasons = schedule_train$season,
+  bandwidth = 14
+)
+
+schedule_offset_contrasts <- imap_dfr(
+  schedule_planned_contrasts,
+  function(contrast, label) {
+
+    schedule_robust_contrast(
+      schedule_offset_models$D4,
+      schedule_offset_hac,
+      contrast,
+      label
+    )
+  }
+) |>
+  mutate(p_Holm = p.adjust(p_value, method = "holm"))
+
+schedule_contrast_sensitivity <- bind_rows(
+  schedule_contrast_results |>
+    filter(bandwidth == 14) |>
+    select(-bandwidth) |>
+    mutate(specification = "Calibrated"),
+
+  schedule_offset_contrasts |>
+    mutate(specification = "Offset")
+) |>
+  select(
+    contrast, specification,
+    estimate, lower, upper, p_Holm
+  ) |>
+  arrange(contrast, specification)
+
+knitr::kable(schedule_bandwidth_sensitivity, digits = 7)
+knitr::kable(schedule_contrast_sensitivity, digits = 7)
+
+schedule_conditional_inference |>
+  mutate(
+    group = reorder(group, partial_R_squared),
+    significance = if_else(
+      significant_both,
+      "Both methods",
+      "Not confirmed by both"
+    )
+  ) |>
+  ggplot(aes(
+    partial_R_squared * 100,
+    group,
+    fill = significance
+  )) +
+  geom_col(width = 0.65) +
+  scale_fill_manual(
+    values = c(
+      "Both methods" = "#2166AC",
+      "Not confirmed by both" = "gray70"
+    )
+  ) +
+  labs(
+    title = "Conditional Scheduling Contributions",
+    subtitle = "Drop-one tests with Holm multiplicity correction",
+    x = "Partial R-squared (%)",
+    y = NULL,
+    fill = "Statistical significance"
+  )
+```
+
+### 7.3I Inference Validation and Persistence
+
+```{r scheduling-inference-checkpoint}
+schedule_inference_checks <- tibble(
+  check = c(
+    "Calendar HAC covariance matrices valid",
+    "Three HAC bandwidths evaluated",
+    "All omnibus comparisons evaluated",
+    "All conditional scheduling groups evaluated",
+    "Identical nested model populations",
+    "All HAC probabilities valid",
+    "All bootstrap probabilities valid",
+    "All planned contrasts evaluated",
+    "Robust confidence intervals ordered",
+    "Offset sensitivity analysis completed",
+    "Training-only inference"
+  ),
+
+  passed = c(
+    all(schedule_hac_checks$finite &
+          schedule_hac_checks$symmetric &
+          schedule_hac_checks$positive_variances &
+          schedule_hac_checks$minimum_eigenvalue > -1e-8),
+
+    n_distinct(schedule_omnibus_hac$bandwidth) == 3,
+
+    nrow(schedule_omnibus_hac) ==
+      3 * nrow(schedule_nested_comparisons),
+
+    nrow(schedule_drop_one_hac) ==
+      3 * length(schedule_team_groups),
+
+    all(map_int(schedule_drop_models, nobs) ==
+          nrow(schedule_train)),
+
+    all(
+      schedule_omnibus_hac$p_value >= 0 &
+      schedule_omnibus_hac$p_value <= 1
+    ) &&
+      all(
+        schedule_drop_one_hac$p_value >= 0 &
+        schedule_drop_one_hac$p_value <= 1
+      ),
+
+    all(
+      schedule_omnibus_bootstrap$bootstrap_p > 0 &
+      schedule_omnibus_bootstrap$bootstrap_p <= 1
+    ) &&
+      all(
+        schedule_drop_one_bootstrap$bootstrap_p > 0 &
+        schedule_drop_one_bootstrap$bootstrap_p <= 1
+      ),
+
+    nrow(schedule_contrast_results) ==
+      3 * length(schedule_planned_contrasts),
+
+    all(
+      schedule_contrast_results$lower <=
+      schedule_contrast_results$estimate &
+      schedule_contrast_results$upper >=
+      schedule_contrast_results$estimate
+    ),
+
+    nrow(schedule_offset_contrasts) ==
+      length(schedule_planned_contrasts),
+
+    all(schedule_train$season <= 2020)
+  )
+)
+
+knitr::kable(schedule_inference_checks)
+
+stopifnot(all(schedule_inference_checks$passed))
+
+saveRDS(
+  list(
+    comparable_R_squared = schedule_common_r_squared,
+    covariance_matrices = schedule_hac_covariances,
+    omnibus_HAC = schedule_omnibus_hac,
+    conditional_HAC = schedule_drop_one_hac,
+    omnibus_bootstrap = schedule_omnibus_bootstrap,
+    conditional_bootstrap = schedule_drop_one_bootstrap,
+    omnibus_inference = schedule_omnibus_inference,
+    conditional_inference = schedule_conditional_inference,
+    robust_coefficients = schedule_robust_coefficients,
+    planned_contrasts = schedule_contrast_results,
+    bandwidth_sensitivity = schedule_bandwidth_sensitivity,
+    specification_sensitivity = schedule_contrast_sensitivity,
+    validation = schedule_inference_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_statistical_inference.rds"
+  )
+)
+
+cat(sprintf(
+  "SCHEDULING INFERENCE VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_inference_checks$passed),
+  nrow(schedule_inference_checks)
+))
+
+cat("STATISTICAL INFERENCE CHECKPOINT: SAVED\n")
+```
+
+## 7.4 Nonlinear Scheduling Effects
+
+### 7.4A Nonlinear Analysis Population
+
+```{r scheduling-nonlinear-population}
+schedule_nonlinear_data <- schedule_primary_data |>
+  mutate(
+    home_rest_capped = pmin(rest_days, 5),
+    away_rest_capped = pmin(opp_rest_days, 5),
+
+    home_travel_burden =
+      travel_miles_per_recovery_day / 1000,
+
+    away_travel_burden =
+      opp_travel_miles_per_recovery_day / 1000
+  )
+
+schedule_nonlinear_features <- unique(c(
+  schedule_extended_features,
+  "home_rest_capped",
+  "away_rest_capped",
+  "home_travel_burden",
+  "away_travel_burden"
+))
+
+schedule_nonlinear_data <- schedule_nonlinear_data |>
+  filter(
+    if_all(
+      all_of(schedule_nonlinear_features),
+      ~ !is.na(.x)
+    ),
+    is.finite(home_travel_burden),
+    is.finite(away_travel_burden)
+  )
+
+schedule_nonlinear_train <- schedule_nonlinear_data |>
+  filter(partition == "training")
+
+schedule_nonlinear_validation <- schedule_nonlinear_data |>
+  filter(partition == "validation")
+
+schedule_nonlinear_inventory <- schedule_nonlinear_data |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    seasons = n_distinct(season),
+    home_rest_max = max(home_rest_capped),
+    away_rest_max = max(away_rest_capped),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_nonlinear_inventory)
+
+schedule_rest_support <- bind_rows(
+  schedule_nonlinear_train |>
+    dplyr::count(rest = home_rest_capped) |>
+    mutate(location = "Home"),
+
+  schedule_nonlinear_train |>
+    dplyr::count(rest = away_rest_capped) |>
+    mutate(location = "Away")
+)
+
+knitr::kable(schedule_rest_support)
+
+stopifnot(
+  nrow(schedule_nonlinear_train) > 0,
+  nrow(schedule_nonlinear_validation) > 0,
+  all(schedule_nonlinear_train$season <= 2020),
+  all(schedule_nonlinear_validation$season %in% 2021:2022)
+)
+```
+
+### 7.4B Nonlinear Model Specifications
+
+```{r scheduling-nonlinear-specifications}
+schedule_smooth_recovery <- c(
+  "s(home_rest_capped, k = 5, bs = 'cr')",
+  "s(away_rest_capped, k = 5, bs = 'cr')"
+)
+
+schedule_smooth_travel <- c(
+  "s(travel_distance_1000mi, k = 5, bs = 'cr')",
+  "s(opp_travel_distance_1000mi, k = 5, bs = 'cr')",
+  "s(opp_distance_from_home_1000mi, k = 5, bs = 'cr')"
+)
+
+schedule_smooth_fatigue <- c(
+  "s(game_fatigue_hl2, k = 5, bs = 'cr')",
+  "s(opp_game_fatigue_hl2, k = 5, bs = 'cr')",
+  "s(travel_fatigue_hl2_1000mi, k = 5, bs = 'cr')",
+  "s(opp_travel_fatigue_hl2_1000mi, k = 5, bs = 'cr')"
+)
+
+schedule_smooth_burden <- c(
+  "s(home_travel_burden, k = 5, bs = 'cr')",
+  "s(away_travel_burden, k = 5, bs = 'cr')"
+)
+
+schedule_nonlinear_terms <- list(
+  N0 = schedule_extended_features,
+
+  N1 = c(
+    setdiff(
+      schedule_extended_features,
+      schedule_group_terms("Recovery")
+    ),
+    schedule_smooth_recovery
+  ),
+
+  N2 = c(
+    setdiff(
+      schedule_extended_features,
+      schedule_group_terms(c("Recovery", "Travel"))
+    ),
+    schedule_smooth_recovery,
+    schedule_smooth_travel
+  ),
+
+  N3 = c(
+    setdiff(
+      schedule_extended_features,
+      schedule_group_terms(
+        c("Recovery", "Travel", "Dynamic_fatigue")
+      )
+    ),
+    schedule_smooth_recovery,
+    schedule_smooth_travel,
+    schedule_smooth_fatigue
+  ),
+
+  N4 = c(
+    setdiff(
+      schedule_extended_features,
+      c(
+        schedule_group_terms("Recovery"),
+        "travel_distance_1000mi",
+        "opp_travel_distance_1000mi"
+      )
+    ),
+    schedule_smooth_recovery,
+    schedule_smooth_burden
+  )
+)
+
+schedule_nonlinear_formulas <- map(
+  schedule_nonlinear_terms,
+  function(terms) {
+    reformulate(
+      c(
+        "season_factor",
+        "offset(quality_expected_margin)",
+        terms
+      ),
+      response = "point_margin"
+    )
+  }
+)
+
+schedule_nonlinear_descriptions <- c(
+  N0 = "Linear benchmark",
+  N1 = "Nonlinear recovery",
+  N2 = "Nonlinear recovery and travel",
+  N3 = "Nonlinear recovery, travel and fatigue",
+  N4 = "Recovery-adjusted travel burden"
+)
+```
+
+
+### 7.4C Penalized GAM Estimation
+
+```{r scheduling-nonlinear-estimation}
+schedule_gam_start <- proc.time()[["elapsed"]]
+
+if (!exists("schedule_nonlinear_models") ||
+    length(schedule_nonlinear_models) != 5) {
+
+  schedule_nonlinear_models <- imap(
+    schedule_nonlinear_formulas,
+    function(formula, model_id) {
+
+      cat("Estimating", model_id, "\n")
+      flush.console()
+
+      mgcv::gam(
+        formula,
+        data = schedule_nonlinear_train,
+        family = gaussian(),
+        method = "REML",
+        select = TRUE,
+        na.action = na.fail
+      )
+    }
+  )
+
+} else {
+  cat("Reusing five previously fitted GAMs.\n")
+}
+
+stopifnot(
+  all(map_lgl(
+    schedule_nonlinear_models,
+    ~ inherits(.x, "gam")
+  ))
+)
+
+schedule_gam_nobs <- function(fit) {
+  length(residuals(fit, type = "response"))
+}
+
+schedule_nonlinear_tss <- sum(
+  (schedule_nonlinear_train$point_margin -
+     mean(schedule_nonlinear_train$point_margin))^2
+)
+
+schedule_gam_performance <- imap_dfr(
+  schedule_nonlinear_models,
+  function(fit, model_id) {
+
+    errors <- residuals(fit, type = "response")
+    rss <- sum(errors^2)
+    n <- length(errors)
+
+    ll <- logLik(fit)
+    effective_parameters <- attr(ll, "df")
+
+    model_edf <- sum(fit$edf)
+    model_mae <- mean(abs(errors))
+    model_rmse <- sqrt(mean(errors^2))
+    model_r_squared <- 1 - rss / schedule_nonlinear_tss
+
+    model_aic <- -2 * as.numeric(ll) +
+      2 * effective_parameters
+
+    model_bic <- -2 * as.numeric(ll) +
+      log(n) * effective_parameters
+
+    model_converged <- isTRUE(fit$converged)
+
+    tibble(
+      model = model_id,
+      description = schedule_nonlinear_descriptions[[model_id]],
+      games = n,
+      effective_df = model_edf,
+      MAE = model_mae,
+      RMSE = model_rmse,
+      R_squared = model_r_squared,
+      AIC = model_aic,
+      BIC = model_bic,
+      converged = model_converged
+    )
+  }
+) |>
+  mutate(
+    RMSE_reduction = RMSE[model == "N0"] - RMSE,
+    AIC_difference = AIC - AIC[model == "N0"]
+  )
+
+knitr::kable(schedule_gam_performance, digits = 6)
+
+cat(
+  "Elapsed seconds:",
+  round(proc.time()[["elapsed"]] - schedule_gam_start, 2),
+  "\n"
+)
+
+stopifnot(
+  all(schedule_gam_performance$converged),
+  all(schedule_gam_performance$games ==
+        nrow(schedule_nonlinear_train))
+)
+
+saveRDS(
+  list(
+    models = schedule_nonlinear_models,
+    performance = schedule_gam_performance
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_nonlinear_fitted.rds"
+  )
+)
+
+cat("NONLINEAR MODEL CHECKPOINT: SAVED\n")
+```
+
+### 7.4D Smooth Complexity and Concurvity
+
+```{r scheduling-smooth-diagnostics}
+schedule_smooth_results <- imap_dfr(
+  schedule_nonlinear_models,
+  function(model, model_id) {
+
+    smooth_table <- summary(model)$s.table
+
+    if (is.null(smooth_table)) {
+      return(tibble())
+    }
+
+    tibble(
+      model = model_id,
+      smooth = rownames(smooth_table),
+      effective_df = smooth_table[, 1],
+      reference_df = smooth_table[, 2],
+      F_statistic = smooth_table[, 3],
+      approximate_p = smooth_table[, 4]
+    )
+  }
+) |>
+  group_by(model) |>
+  mutate(
+    p_Holm = p.adjust(
+      approximate_p,
+      method = "holm"
+    )
+  ) |>
+  ungroup()
+
+knitr::kable(schedule_smooth_results, digits = 7)
+
+schedule_concurvity_results <- imap_dfr(
+  schedule_nonlinear_models[c("N1", "N2", "N3", "N4")],
+  function(model, model_id) {
+
+    values <- mgcv::concurvity(
+      model,
+      full = TRUE
+    )
+
+    tibble(
+      model = model_id,
+      term = colnames(values),
+      worst = as.numeric(values["worst", ]),
+      observed = as.numeric(values["observed", ]),
+      estimate = as.numeric(values["estimate", ])
+    )
+  }
+)
+
+schedule_concurvity_summary <- schedule_concurvity_results |>
+  filter(term != "para") |>
+  group_by(model) |>
+  summarise(
+    maximum_concurvity = max(worst),
+    median_concurvity = median(estimate),
+    terms_above_080 = sum(estimate > 0.80),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_concurvity_summary, digits = 5)
+```
+
+### 7.4E Centered Nonlinear Effect Curves
+
+```{r scheduling-nonlinear-effect-curves}
+schedule_smooth_curve <- function(
+    model, data, variable, grid,
+    reference, label, multiplier = 1) {
+
+  baseline <- data[1, , drop = FALSE]
+
+  newdata <- baseline[
+    rep(1, length(grid)),
+    ,
+    drop = FALSE
+  ]
+
+  newdata[[variable]] <- grid
+  baseline[[variable]] <- reference
+
+  X <- predict(
+    model,
+    newdata = newdata,
+    type = "lpmatrix"
+  )
+
+  X_ref <- predict(
+    model,
+    newdata = baseline,
+    type = "lpmatrix"
+  )
+
+  L <- sweep(X, 2, as.numeric(X_ref), "-")
+
+  V <- vcov(model, unconditional = TRUE)
+
+  estimate <- as.numeric(L %*% coef(model)) * multiplier
+
+  se <- sqrt(pmax(
+    0,
+    rowSums((L %*% V) * L)
+  ))
+
+  tibble(
+    variable = variable,
+    effect = label,
+    value = grid,
+    reference = reference,
+    estimate = estimate,
+    lower = estimate - qnorm(0.975) * se,
+    upper = estimate + qnorm(0.975) * se
+  )
+}
+
+schedule_rest_curves <- bind_rows(
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N1,
+    schedule_nonlinear_train,
+    "home_rest_capped",
+    grid = seq(0, 5, length.out = 101),
+    reference = 1,
+    label = "Home recovery"
+  ),
+
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N1,
+    schedule_nonlinear_train,
+    "away_rest_capped",
+    grid = seq(0, 5, length.out = 101),
+    reference = 1,
+    label = "Away recovery",
+    multiplier = -1
+  )
+)
+
+schedule_rest_curves |>
+  ggplot(aes(value, estimate)) +
+  geom_ribbon(
+    aes(ymin = lower, ymax = upper),
+    fill = "#2166AC", alpha = 0.15
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed", color = "gray50"
+  ) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dotted", color = "gray50"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  facet_wrap(~ effect) +
+  scale_x_continuous(
+    breaks = 0:5,
+    labels = c("0", "1", "2", "3", "4", "5+")
+  ) +
+  labs(
+    title = "Nonlinear Recovery and Team Performance",
+    subtitle = "Reference: one day of rest",
+    x = "Days of rest",
+    y = "Change in own-team scoring margin"
+  )
+
+schedule_travel_curves <- bind_rows(
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N2,
+    schedule_nonlinear_train,
+    "travel_distance_1000mi",
+    grid = seq(
+      0,
+      quantile(
+        schedule_nonlinear_train$travel_distance_1000mi,
+        0.99
+      ),
+      length.out = 100
+    ),
+    reference = 0,
+    label = "Home travel"
+  ),
+
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N2,
+    schedule_nonlinear_train,
+    "opp_travel_distance_1000mi",
+    grid = seq(
+      0,
+      quantile(
+        schedule_nonlinear_train$opp_travel_distance_1000mi,
+        0.99
+      ),
+      length.out = 100
+    ),
+    reference = 0,
+    label = "Away travel",
+    multiplier = -1
+  )
+)
+
+schedule_travel_curves |>
+  ggplot(aes(value * 1000, estimate)) +
+  geom_ribbon(
+    aes(ymin = lower, ymax = upper),
+    fill = "#2166AC", alpha = 0.15
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed", color = "gray50"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  facet_wrap(~ effect) +
+  labs(
+    title = "Nonlinear Travel Distance and Performance",
+    subtitle = "Conditional effects within the 99th percentile",
+    x = "Travel distance (miles)",
+    y = "Change in own-team scoring margin"
+  )
+```
+
+### 7.4F Recovery-Adjusted Travel Burden
+
+```{r scheduling-nonlinear-travel-burden}
+schedule_burden_curves <- bind_rows(
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N4,
+    schedule_nonlinear_train,
+    "home_travel_burden",
+    grid = seq(
+      0,
+      quantile(
+        schedule_nonlinear_train$home_travel_burden,
+        0.99
+      ),
+      length.out = 100
+    ),
+    reference = 0,
+    label = "Home travel burden"
+  ),
+
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N4,
+    schedule_nonlinear_train,
+    "away_travel_burden",
+    grid = seq(
+      0,
+      quantile(
+        schedule_nonlinear_train$away_travel_burden,
+        0.99
+      ),
+      length.out = 100
+    ),
+    reference = 0,
+    label = "Away travel burden",
+    multiplier = -1
+  )
+)
+
+schedule_burden_curves |>
+  ggplot(aes(value * 1000, estimate)) +
+  geom_ribbon(
+    aes(ymin = lower, ymax = upper),
+    fill = "#2166AC", alpha = 0.15
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed", color = "gray50"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  facet_wrap(~ effect) +
+  labs(
+    title = "Recovery-Adjusted Travel Burden",
+    subtitle = "Travel distance relative to available recovery time",
+    x = "Miles per recovery day",
+    y = "Change in own-team scoring margin"
+  )
+
+schedule_rest_effect_table <- bind_rows(
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N1,
+    schedule_nonlinear_train,
+    "home_rest_capped",
+    grid = 0:5,
+    reference = 1,
+    label = "Home recovery"
+  ),
+
+  schedule_smooth_curve(
+    schedule_nonlinear_models$N1,
+    schedule_nonlinear_train,
+    "away_rest_capped",
+    grid = 0:5,
+    reference = 1,
+    label = "Away recovery",
+    multiplier = -1
+  )
+) |>
+  select(effect, rest_days = value, estimate, lower, upper)
+
+knitr::kable(schedule_rest_effect_table, digits = 5)
+```
+
+### 7.4G Temporal Predictive Comparison
+
+```{r scheduling-nonlinear-validation}
+schedule_gam_predictive_models <- imap(
+  schedule_nonlinear_terms,
+  function(terms, model_id) {
+
+    formula <- reformulate(
+      c("offset(quality_expected_margin)", terms),
+      response = "point_margin"
+    )
+
+    mgcv::gam(
+      formula,
+      data = schedule_nonlinear_train,
+      family = gaussian(),
+      method = "REML",
+      select = TRUE,
+      na.action = na.fail
+    )
+  }
+)
+
+schedule_gam_validation_predictions <- imap_dfr(
+  schedule_gam_predictive_models,
+  function(model, model_id) {
+
+    predicted <- as.numeric(predict(
+      model,
+      newdata = schedule_nonlinear_validation,
+      type = "response"
+    ))
+
+    tibble(
+      game_id = schedule_nonlinear_validation$game_id,
+      season = schedule_nonlinear_validation$season,
+      game_date = schedule_nonlinear_validation$game_date,
+      actual = schedule_nonlinear_validation$point_margin,
+      model = model_id,
+      predicted_margin = predicted,
+      residual = actual - predicted
+    )
+  }
+)
+
+schedule_gam_validation_performance <-
+  schedule_gam_validation_predictions |>
+  group_by(model) |>
+  summarise(
+    games = n(),
+    MAE = mean(abs(residual)),
+    RMSE = sqrt(mean(residual^2)),
+    R_squared = 1 -
+      sum(residual^2) /
+      sum((actual - mean(actual))^2),
+    directional_accuracy = mean(
+      if_else(
+        predicted_margin == 0,
+        0.5,
+        as.numeric(sign(predicted_margin) == sign(actual))
+      )
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    RMSE_reduction = RMSE[model == "N0"] - RMSE,
+    MSE_reduction = RMSE[model == "N0"]^2 - RMSE^2
+  ) |>
+  arrange(RMSE)
+
+knitr::kable(schedule_gam_validation_performance, digits = 6)
+```
+
+### 7.4H Validation and Persistence
+
+```{r scheduling-nonlinear-checkpoint}
+schedule_nonlinear_checks <- tibble(
+  check = c(
+    "Five explanatory GAM specifications estimated",
+    "Five predictive GAM specifications estimated",
+    "Identical training populations",
+    "Identical validation populations",
+    "All explanatory models converged",
+    "All predictive models converged",
+    "Unique model-game validation predictions",
+    "Finite validation predictions",
+    "Recovery reference effects equal zero",
+    "Training-only model estimation",
+    "Final test seasons excluded"
+  ),
+
+  passed = c(
+    length(schedule_nonlinear_models) == 5,
+
+    length(schedule_gam_predictive_models) == 5,
+
+    all(schedule_gam_performance$games ==
+          nrow(schedule_nonlinear_train)) &&
+      all(map_int(schedule_gam_predictive_models, nobs) ==
+            nrow(schedule_nonlinear_train)),
+
+    all(schedule_gam_validation_performance$games ==
+          nrow(schedule_nonlinear_validation)),
+
+    all(schedule_gam_performance$converged),
+
+    all(map_lgl(
+      schedule_gam_predictive_models,
+      ~ isTRUE(.x$converged)
+    )),
+
+    !anyDuplicated(
+      schedule_gam_validation_predictions[c("model", "game_id")]
+    ),
+
+    all(is.finite(
+      schedule_gam_validation_predictions$predicted_margin
+    )),
+
+    all(abs(
+      schedule_rest_effect_table$estimate[
+        schedule_rest_effect_table$rest_days == 1
+      ]
+    ) < 1e-10),
+
+    all(schedule_nonlinear_train$season <= 2020),
+
+    all(schedule_nonlinear_data$season <= 2022)
+  )
+)
+
+knitr::kable(schedule_nonlinear_checks)
+
+stopifnot(all(schedule_nonlinear_checks$passed))
+
+saveRDS(
+  list(
+    explanatory_models = schedule_nonlinear_models,
+    predictive_models = schedule_gam_predictive_models,
+    training_performance = schedule_gam_performance,
+    validation_performance = schedule_gam_validation_performance,
+    validation_predictions = schedule_gam_validation_predictions,
+    smooth_results = schedule_smooth_results,
+    concurvity = schedule_concurvity_results,
+    rest_effects = schedule_rest_effect_table,
+    rest_curves = schedule_rest_curves,
+    travel_curves = schedule_travel_curves,
+    burden_curves = schedule_burden_curves,
+    population = schedule_nonlinear_inventory,
+    validation = schedule_nonlinear_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_nonlinear_complete.rds"
+  )
+)
+
+cat(sprintf(
+  "NONLINEAR VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_nonlinear_checks$passed),
+  nrow(schedule_nonlinear_checks)
+))
+
+cat("NONLINEAR ANALYSIS CHECKPOINT: SAVED\n")
+```
+
+
+
+
+## 7.5 Scheduling Interactions
+
+### 7.5A Interaction Variables and Specifications
+
+```{r scheduling-interaction-specifications}
+schedule_interaction_data <- schedule_primary_data |>
+  mutate(
+    home_b2b = as.integer(rest_days == 0),
+    away_b2b = as.integer(opp_rest_days == 0)
+  )
+
+schedule_interaction_train <- schedule_interaction_data |>
+  filter(partition == "training")
+
+schedule_interaction_validation <- schedule_interaction_data |>
+  filter(partition == "validation")
+
+schedule_quality_center <- mean(
+  c(
+    schedule_interaction_train$quality_home,
+    schedule_interaction_train$quality_away
+  )
+)
+
+schedule_quality_scale <- sd(
+  c(
+    schedule_interaction_train$quality_home,
+    schedule_interaction_train$quality_away
+  )
+)
+
+standardize_interaction_quality <- function(data) {
+  data |>
+    mutate(
+      home_quality_z =
+        (quality_home - schedule_quality_center) /
+        schedule_quality_scale,
+
+      away_quality_z =
+        (quality_away - schedule_quality_center) /
+        schedule_quality_scale
+    )
+}
+
+schedule_interaction_train <- standardize_interaction_quality(
+  schedule_interaction_train
+)
+
+schedule_interaction_validation <- standardize_interaction_quality(
+  schedule_interaction_validation
+)
+
+schedule_interaction_groups <- list(
+  I1 = c(
+    "home_b2b:travel_distance_1000mi",
+    "away_b2b:opp_travel_distance_1000mi"
+  ),
+
+  I2 = c(
+    "home_b2b:clock_advance_hours",
+    "home_b2b:clock_delay_hours",
+    "away_b2b:opp_clock_advance_hours",
+    "away_b2b:opp_clock_delay_hours"
+  ),
+
+  I3 = "home_b2b:away_b2b",
+
+  I4 = c(
+    "home_b2b:home_quality_z",
+    "away_b2b:away_quality_z"
+  )
+)
+
+# B2B main effects are already represented by rest categories.
+schedule_interaction_base <- c(
+  schedule_extended_features,
+  "home_quality_z",
+  "away_quality_z"
+)
+
+schedule_interaction_terms <- c(
+  list(I0 = character(0)),
+  schedule_interaction_groups,
+  list(I5 = unlist(
+    schedule_interaction_groups,
+    use.names = FALSE
+  ))
+)
+
+schedule_interaction_descriptions <- c(
+  I0 = "Additive benchmark",
+  I1 = "Recovery and travel",
+  I2 = "Recovery and circadian disruption",
+  I3 = "Joint back-to-back status",
+  I4 = "Recovery and franchise strength",
+  I5 = "All interactions"
+)
+
+schedule_interaction_formula <- function(
+    interactions, explanatory = TRUE) {
+
+  reformulate(
+    c(
+      "offset(quality_expected_margin)",
+      if (explanatory) "season_factor",
+      schedule_interaction_base,
+      interactions
+    ),
+    response = "point_margin"
+  )
+}
+
+stopifnot(
+  nrow(schedule_interaction_train) == 17601,
+  nrow(schedule_interaction_validation) == 2278,
+  schedule_quality_scale > 0
+)
+
+knitr::kable(
+  tibble(
+    model = names(schedule_interaction_terms),
+    description = unname(schedule_interaction_descriptions),
+    interaction_terms = lengths(schedule_interaction_terms)
+  )
+)
+
+schedule_interaction_train |>
+  dplyr::count(home_b2b, away_b2b) |>
+  mutate(proportion = n / sum(n)) |>
+  knitr::kable(digits = 5)
+```
+
+### 7.5B Interaction Model Estimation
+
+```{r scheduling-interaction-estimation}
+schedule_interaction_models <- map(
+  schedule_interaction_terms,
+  function(interactions) {
+    lm(
+      schedule_interaction_formula(interactions),
+      data = schedule_interaction_train,
+      na.action = na.fail
+    )
+  }
+)
+
+schedule_interaction_performance <- imap_dfr(
+  schedule_interaction_models,
+  function(fit, model_id) {
+
+    schedule_regression_metrics(fit) |>
+      mutate(
+        model = model_id,
+        description =
+          schedule_interaction_descriptions[[model_id]],
+        comparable_R_squared =
+          1 - RSS / schedule_total_variation,
+        .before = 1
+      )
+  }
+) |>
+  mutate(
+    partial_R_squared =
+      (RSS[model == "I0"] - RSS) / RSS[model == "I0"],
+
+    RMSE_reduction =
+      RMSE[model == "I0"] - RMSE
+  )
+
+knitr::kable(
+  schedule_interaction_performance |>
+    select(
+      model, games, parameters,
+      RMSE, comparable_R_squared,
+      partial_R_squared, AIC, BIC
+    ),
+  digits = 7
+)
+
+stopifnot(
+  all(map_lgl(
+    schedule_interaction_models,
+    ~ !anyNA(coef(.x))
+  )),
+  all(map_int(
+    schedule_interaction_models, nobs
+  ) == 17601)
+)
+```
+
+### 7.5C Robust Interaction Hypothesis Tests
+
+```{r scheduling-interaction-inference}
+schedule_interaction_covariances <- setNames(
+  map(
+    schedule_hac_bandwidths,
+    function(bandwidth) {
+      map(
+        schedule_interaction_models,
+        schedule_calendar_hac,
+        dates = schedule_interaction_train$game_date,
+        seasons = schedule_interaction_train$season,
+        bandwidth = bandwidth
+      )
+    }
+  ),
+  as.character(schedule_hac_bandwidths)
+)
+
+schedule_interaction_hac <- map_dfr(
+  schedule_hac_bandwidths,
+  function(bandwidth) {
+
+    imap_dfr(
+      schedule_interaction_models[paste0("I", 1:5)],
+      function(fit, model_id) {
+
+        restrictions <- setdiff(
+          names(coef(fit)),
+          names(coef(schedule_interaction_models$I0))
+        )
+
+        V <- schedule_interaction_covariances[[as.character(bandwidth)]][[model_id]]
+
+        schedule_joint_wald(
+          fit, V, restrictions
+        ) |>
+          mutate(
+            model = model_id,
+            bandwidth = bandwidth,
+            .before = 1
+          )
+      }
+    )
+  }
+) |>
+  group_by(bandwidth) |>
+  mutate(p_Holm = p.adjust(p_value, method = "holm")) |>
+  ungroup()
+
+schedule_interaction_bootstrap <- imap_dfr(
+  schedule_interaction_models[paste0("I", 1:5)],
+  function(fit, model_id) {
+
+    schedule_wild_bootstrap(
+      schedule_interaction_models$I0,
+      fit,
+      schedule_interaction_train$season
+    ) |>
+      mutate(model = model_id, .before = 1)
+  }
+) |>
+  mutate(
+    bootstrap_p_Holm =
+      p.adjust(bootstrap_p, method = "holm")
+  )
+
+schedule_interaction_inference <- schedule_interaction_hac |>
+  select(model, bandwidth, p_Holm) |>
+  pivot_wider(
+    names_from = bandwidth,
+    values_from = p_Holm,
+    names_prefix = "HAC_"
+  ) |>
+  left_join(
+    schedule_interaction_bootstrap |>
+      select(model, bootstrap_p, bootstrap_p_Holm),
+    by = "model"
+  ) |>
+  left_join(
+    schedule_interaction_performance |>
+      select(model, partial_R_squared, RMSE_reduction),
+    by = "model"
+  ) |>
+  mutate(
+    description =
+      unname(schedule_interaction_descriptions[model]),
+
+    significant_all_methods =
+      HAC_7 < 0.05 &
+      HAC_14 < 0.05 &
+      HAC_28 < 0.05 &
+      bootstrap_p_Holm < 0.05
+  )
+
+knitr::kable(schedule_interaction_inference, digits = 7)
+```
+
+### 7.5D Interaction Coefficients
+
+```{r scheduling-interaction-coefficients}
+schedule_interaction_coefficients <- imap_dfr(
+  schedule_interaction_models[paste0("I", 1:5)],
+  function(fit, model_id) {
+
+    V <- schedule_interaction_covariances[["14"]][[model_id]]
+
+    b <- coef(fit)
+    se <- sqrt(diag(V))
+
+    tibble(
+      model = model_id,
+      term = names(b),
+      estimate = unname(b),
+      robust_se = unname(se)
+    ) |>
+      filter(grepl(":", term)) |>
+      mutate(
+        lower = estimate - qnorm(0.975) * robust_se,
+        upper = estimate + qnorm(0.975) * robust_se,
+        p_value = 2 * pnorm(-abs(estimate / robust_se))
+      )
+  }
+) |>
+  group_by(model) |>
+  mutate(p_Holm = p.adjust(p_value, method = "holm")) |>
+  ungroup()
+
+knitr::kable(
+  schedule_interaction_coefficients |>
+    filter(model == "I5"),
+  digits = 6
+)
+
+schedule_interaction_coefficients |>
+  filter(model == "I5") |>
+  mutate(
+    term = reorder(term, estimate),
+    significant = p_Holm < 0.05
+  ) |>
+  ggplot(aes(estimate, term, color = significant)) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper),
+    orientation = "y",
+    width = 0.15
+  ) +
+  geom_point(size = 2.5) +
+  scale_color_manual(
+    values = c("TRUE" = "#2166AC", "FALSE" = "gray55")
+  ) +
+  labs(
+    title = "Conditional Scheduling Interaction Effects",
+    subtitle = "Joint interaction model with 14-day HAC intervals",
+    x = "Interaction coefficient (home margin)",
+    y = NULL,
+    color = "Holm significant"
+  )
+```
+
+### 7.5E Recovery and Travel Effect Modification
+
+```{r scheduling-interaction-travel-curves}
+schedule_b2b_travel_effect <- function(
+    fit, V, location, data) {
+
+  home <- location == "Home"
+
+  rest_term <- if (home) {
+    "home_rest_category0 days"
+  } else {
+    "away_rest_category0 days"
+  }
+
+  travel_term <- if (home) {
+    "travel_distance_1000mi"
+  } else {
+    "opp_travel_distance_1000mi"
+  }
+
+  b2b_term <- if (home) "home_b2b" else "away_b2b"
+
+  candidates <- c(
+    paste(b2b_term, travel_term, sep = ":"),
+    paste(travel_term, b2b_term, sep = ":")
+  )
+
+  interaction_term <- intersect(
+    candidates, names(coef(fit))
+  )
+
+  stopifnot(length(interaction_term) == 1)
+
+  # Restrict the grid to overlapping travel support.
+  limits <- map_dfr(
+    0:1,
+    function(status) {
+
+      values <- data[[travel_term]][
+        data[[b2b_term]] == status
+      ]
+
+      tibble(
+        lower = min(values),
+        upper = unname(quantile(values, 0.95))
+      )
+    }
+  )
+
+  distances <- seq(
+    max(limits$lower),
+    min(limits$upper),
+    length.out = 100
+  )
+
+  orientation <- if (home) 1 else -1
+
+  map_dfr(
+    distances,
+    function(distance) {
+
+      contrast <- setNames(
+        orientation * c(1, distance),
+        c(rest_term, interaction_term)
+      )
+
+      schedule_robust_contrast(
+        fit, V, contrast, location
+      ) |>
+        mutate(
+          location = location,
+          distance_miles = distance * 1000
+        )
+    }
+  )
+}
+
+schedule_interaction_travel_curves <- map_dfr(
+  c("Home", "Away"),
+  function(location) {
+    schedule_b2b_travel_effect(
+      schedule_interaction_models$I1,
+      schedule_interaction_covariances[["14"]]$I1,
+      location,
+      schedule_interaction_train
+    )
+  }
+)
+
+schedule_interaction_travel_curves |>
+  ggplot(aes(distance_miles, estimate)) +
+  geom_ribbon(
+    aes(ymin = lower, ymax = upper),
+    fill = "#2166AC",
+    alpha = 0.15
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_wrap(~ location) +
+  labs(
+    title = "Back-to-Back Penalty by Travel Distance",
+    subtitle = "Relative to one day of rest at equivalent travel distance",
+    x = "Travel distance (miles)",
+    y = "Estimated own-team margin effect"
+  )
+```
+
+### 7.5F Conditional Joint Recovery Effects
+
+```{r scheduling-joint-recovery-effects}
+schedule_joint_recovery_contrasts <- list(
+  "Neither team B2B" = c(
+    "home_rest_category0 days" = 0
+  ),
+
+  "Home only B2B" = c(
+    "home_rest_category0 days" = 1
+  ),
+
+  "Away only B2B" = c(
+    "away_rest_category0 days" = 1
+  ),
+
+  "Both teams B2B" = c(
+    "home_rest_category0 days" = 1,
+    "away_rest_category0 days" = 1,
+    "home_b2b:away_b2b" = 1
+  )
+)
+
+schedule_joint_recovery_results <- imap_dfr(
+  schedule_joint_recovery_contrasts,
+  function(contrast, label) {
+
+    if (all(contrast == 0)) {
+      return(tibble(
+        contrast = label,
+        estimate = 0,
+        robust_se = 0,
+        lower = 0,
+        upper = 0,
+        p_value = NA_real_
+      ))
+    }
+
+    schedule_robust_contrast(
+      schedule_interaction_models$I3,
+      schedule_interaction_covariances[["14"]]$I3,
+      contrast,
+      label
+    )
+  }
+) |>
+  mutate(p_Holm = p.adjust(p_value, method = "holm"))
+
+knitr::kable(schedule_joint_recovery_results, digits = 6)
+
+schedule_joint_recovery_results |>
+  mutate(
+    contrast = factor(
+      contrast,
+      levels = names(schedule_joint_recovery_contrasts)
+    )
+  ) |>
+  ggplot(aes(contrast, estimate)) +
+  geom_col(fill = "#2166AC", width = 0.55) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 0.15
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Joint Back-to-Back Scheduling Effects",
+    subtitle = "Reference: both teams have one day of rest",
+    x = NULL,
+    y = "Change in home scoring margin"
+  )
+```
+
+### 7.5G Temporal Predictive Evaluation
+
+```{r scheduling-interaction-prediction}
+schedule_interaction_predictive_models <- map(
+  schedule_interaction_terms,
+  function(interactions) {
+    lm(
+      schedule_interaction_formula(
+        interactions, explanatory = FALSE
+      ),
+      data = schedule_interaction_train,
+      na.action = na.fail
+    )
+  }
+)
+
+schedule_interaction_predictions <- imap_dfr(
+  schedule_interaction_predictive_models,
+  function(fit, model_id) {
+
+    predicted <- as.numeric(predict(
+      fit,
+      newdata = schedule_interaction_validation
+    ))
+
+    tibble(
+      game_id = schedule_interaction_validation$game_id,
+      season = schedule_interaction_validation$season,
+      game_date = schedule_interaction_validation$game_date,
+      actual = schedule_interaction_validation$point_margin,
+      model = model_id,
+      predicted_margin = predicted,
+      residual = actual - predicted
+    )
+  }
+)
+
+schedule_interaction_validation_performance <-
+  schedule_interaction_predictions |>
+  group_by(model) |>
+  summarise(
+    games = n(),
+    MAE = mean(abs(residual)),
+    RMSE = sqrt(mean(residual^2)),
+    R_squared = 1 -
+      sum(residual^2) /
+      sum((actual - mean(actual))^2),
+    directional_accuracy = mean(
+      if_else(
+        predicted_margin == 0,
+        0.5,
+        as.numeric(sign(predicted_margin) == sign(actual))
+      )
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    RMSE_reduction = RMSE[model == "I0"] - RMSE,
+    MSE_reduction = RMSE[model == "I0"]^2 - RMSE^2
+  ) |>
+  arrange(RMSE)
+
+knitr::kable(
+  schedule_interaction_validation_performance,
+  digits = 7
+)
+```
+
+### 7.5H Validation and Persistence
+
+```{r scheduling-interaction-checkpoint}
+schedule_interaction_checks <- tibble(
+  check = c(
+    "Six explanatory specifications estimated",
+    "Six predictive specifications estimated",
+    "Common training populations",
+    "Common validation populations",
+    "All explanatory models full rank",
+    "All predictive models full rank",
+    "All interaction families evaluated",
+    "Valid HAC covariance matrices",
+    "Unique model-game predictions",
+    "Finite validation predictions",
+    "Final test seasons excluded"
+  ),
+  passed = c(
+    length(schedule_interaction_models) == 6,
+    length(schedule_interaction_predictive_models) == 6,
+    all(map_int(schedule_interaction_models, nobs) == 17601),
+    all(schedule_interaction_validation_performance$games == 2278),
+
+    all(map_lgl(
+      schedule_interaction_models,
+      ~ !anyNA(coef(.x))
+    )),
+
+    all(map_lgl(
+      schedule_interaction_predictive_models,
+      ~ !anyNA(coef(.x))
+    )),
+
+    nrow(schedule_interaction_inference) == 5,
+
+    all(map_lgl(
+      schedule_interaction_covariances,
+      function(covariances) {
+        all(map_lgl(
+          covariances,
+          ~ all(is.finite(.x)) &&
+            isSymmetric(.x) &&
+            all(diag(.x) > 0)
+        ))
+      }
+    )),
+
+    !anyDuplicated(
+      schedule_interaction_predictions[c("model", "game_id")]
+    ),
+
+    all(is.finite(
+      schedule_interaction_predictions$predicted_margin
+    )),
+
+    all(schedule_interaction_train$season <= 2020) &&
+      all(schedule_interaction_validation$season %in% 2021:2022)
+  )
+)
+
+knitr::kable(schedule_interaction_checks)
+stopifnot(all(schedule_interaction_checks$passed))
+
+saveRDS(
+  list(
+    explanatory_models = schedule_interaction_models,
+    predictive_models = schedule_interaction_predictive_models,
+    performance = schedule_interaction_performance,
+    inference = schedule_interaction_inference,
+    HAC = schedule_interaction_hac,
+    bootstrap = schedule_interaction_bootstrap,
+    coefficients = schedule_interaction_coefficients,
+    travel_curves = schedule_interaction_travel_curves,
+    joint_recovery = schedule_joint_recovery_results,
+    validation_predictions = schedule_interaction_predictions,
+    validation_performance = schedule_interaction_validation_performance,
+    quality_center = schedule_quality_center,
+    quality_scale = schedule_quality_scale,
+    validation = schedule_interaction_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_interactions_complete.rds"
+  )
+)
+
+cat(sprintf(
+  "INTERACTION VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_interaction_checks$passed),
+  nrow(schedule_interaction_checks)
+))
+
+cat("INTERACTION ANALYSIS CHECKPOINT: SAVED\n")
+```
+
+
+## 7.6 Hierarchical Franchise Sensitivity
+
+### 7.6A Hierarchical Model Population
+
+```{r scheduling-hierarchical-population}
+schedule_hierarchical_train <- schedule_train |>
+  mutate(
+    home_b2b = as.numeric(rest_days == 0),
+    away_b2b = as.numeric(opp_rest_days == 0),
+    home_franchise = factor(team_id),
+    away_franchise = factor(opponent_id)
+  )
+
+schedule_hierarchical_validation <- schedule_validation |>
+  mutate(
+    home_b2b = as.numeric(rest_days == 0),
+    away_b2b = as.numeric(opp_rest_days == 0),
+    home_franchise = factor(
+      team_id,
+      levels = levels(schedule_hierarchical_train$home_franchise)
+    ),
+    away_franchise = factor(
+      opponent_id,
+      levels = levels(schedule_hierarchical_train$away_franchise)
+    )
+  )
+
+schedule_franchise_exposure <- full_join(
+  schedule_hierarchical_train |>
+    group_by(franchise_id = team_id) |>
+    summarise(
+      home_games = n(),
+      home_b2b_games = sum(home_b2b),
+      home_clock_advance_games = sum(clock_advance_hours > 0),
+      .groups = "drop"
+    ),
+
+  schedule_hierarchical_train |>
+    group_by(franchise_id = opponent_id) |>
+    summarise(
+      away_games = n(),
+      away_b2b_games = sum(away_b2b),
+      away_clock_advance_games =
+        sum(opp_clock_advance_hours > 0),
+      .groups = "drop"
+    ),
+
+  by = "franchise_id"
+)
+
+schedule_franchise_labels <- schedule_hierarchical_train |>
+  arrange(desc(game_date)) |>
+  distinct(team_id, .keep_all = TRUE) |>
+  transmute(
+    franchise_id = team_id,
+    franchise = team_name
+  )
+
+schedule_franchise_exposure <- schedule_franchise_exposure |>
+  left_join(
+    schedule_franchise_labels,
+    by = "franchise_id"
+  )
+
+knitr::kable(schedule_franchise_exposure)
+
+stopifnot(
+  nrow(schedule_hierarchical_train) == 17601,
+  nrow(schedule_hierarchical_validation) == 2278,
+  nrow(schedule_franchise_exposure) == 30,
+  all(schedule_franchise_exposure$home_b2b_games > 0),
+  all(schedule_franchise_exposure$away_b2b_games > 0)
+)
+```
+
+### 7.6B Mixed-Effects Model Specifications
+
+```{r scheduling-hierarchical-specifications}
+schedule_hierarchical_random_terms <- list(
+
+  HIER0 = character(0),
+
+  HIER1 = c(
+    "(1 | home_franchise)",
+    "(1 | away_franchise)"
+  ),
+
+  HIER2 = c(
+    "(1 | home_franchise)",
+    "(1 | away_franchise)",
+    "(0 + home_b2b | home_franchise)",
+    "(0 + away_b2b | away_franchise)"
+  ),
+
+  HIER3 = c(
+    "(1 | home_franchise)",
+    "(1 | away_franchise)",
+    "(0 + home_b2b | home_franchise)",
+    "(0 + away_b2b | away_franchise)",
+    "(0 + clock_advance_hours | home_franchise)",
+    "(0 + opp_clock_advance_hours | away_franchise)"
+  )
+)
+
+schedule_hierarchical_formula <- function(
+    random_terms, explanatory = TRUE) {
+
+  reformulate(
+    c(
+      "offset(quality_expected_margin)",
+      if (explanatory) "season_factor",
+      schedule_extended_features,
+      random_terms
+    ),
+    response = "point_margin"
+  )
+}
+
+schedule_hierarchical_formulas <- map(
+  schedule_hierarchical_random_terms,
+  schedule_hierarchical_formula
+)
+
+schedule_hierarchical_fit <- function(
+    formula, data, mixed = TRUE) {
+
+  if (!mixed) {
+    return(lm(
+      formula,
+      data = data,
+      na.action = na.fail
+    ))
+  }
+
+  lme4::lmer(
+    formula,
+    data = data,
+    REML = FALSE,
+    na.action = na.fail,
+    control = lme4::lmerControl(
+      optimizer = "bobyqa",
+      optCtrl = list(maxfun = 30000)
+    )
+  )
+}
+```
+
+### 7.6C Hierarchical Model Estimation
+
+```{r scheduling-hierarchical-estimation}
+schedule_hierarchical_start <- proc.time()[["elapsed"]]
+
+schedule_hierarchical_models <- imap(
+  schedule_hierarchical_formulas,
+  function(formula, model_id) {
+
+    cat("Estimating", model_id, "\n")
+    flush.console()
+
+    schedule_hierarchical_fit(
+      formula,
+      schedule_hierarchical_train,
+      mixed = model_id != "HIER0"
+    )
+  }
+)
+
+schedule_mixed_diagnostics <- function(fit) {
+
+  if (!inherits(fit, "merMod")) {
+    return(list(
+      singular = FALSE,
+      converged = TRUE
+    ))
+  }
+
+  messages <- fit@optinfo$conv$lme4$messages
+
+  if (length(messages)) {
+    messages <- messages[
+      !grepl("boundary \\(singular\\)", messages)
+    ]
+  }
+
+  list(
+    singular = lme4::isSingular(fit, tol = 1e-4),
+    converged =
+      isTRUE(fit@optinfo$conv$opt == 0) &&
+      length(messages) == 0
+  )
+}
+
+schedule_hierarchical_performance <- imap_dfr(
+  schedule_hierarchical_models,
+  function(fit, model_id) {
+
+    errors <- residuals(fit)
+    diagnostics <- schedule_mixed_diagnostics(fit)
+    ll <- logLik(fit)
+
+    tibble(
+      model = model_id,
+      games = length(errors),
+      parameters = attr(ll, "df"),
+      log_likelihood = as.numeric(ll),
+      RMSE = sqrt(mean(errors^2)),
+      R_squared =
+        1 - sum(errors^2) / schedule_total_variation,
+      AIC = AIC(fit),
+      BIC = BIC(fit),
+      singular = diagnostics$singular,
+      converged = diagnostics$converged
+    )
+  }
+) |>
+  mutate(
+    AIC_difference = AIC - AIC[model == "HIER0"],
+    BIC_difference = BIC - BIC[model == "HIER0"]
+  )
+
+knitr::kable(schedule_hierarchical_performance, digits = 6)
+
+cat(
+  "Estimation seconds:",
+  round(
+    proc.time()[["elapsed"]] -
+      schedule_hierarchical_start,
+    2
+  ),
+  "\n"
+)
+
+saveRDS(
+  list(
+    models = schedule_hierarchical_models,
+    performance = schedule_hierarchical_performance
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_hierarchical_fitted.rds"
+  )
+)
+
+cat("HIERARCHICAL MODEL CHECKPOINT: SAVED\n")
+```
+
+### 7.6D Between-Franchise Heterogeneity
+
+```{r scheduling-hierarchical-variance-components}
+schedule_hierarchical_variances <- imap_dfr(
+  schedule_hierarchical_models[-1],
+  function(fit, model_id) {
+
+    as.data.frame(lme4::VarCorr(fit)) |>
+      transmute(
+        model = model_id,
+        grouping = grp,
+        coefficient = var1,
+        variance = vcov,
+        standard_deviation = sdcor
+      )
+  }
+)
+
+knitr::kable(
+  schedule_hierarchical_variances,
+  digits = 6
+)
+
+schedule_hierarchical_comparisons <- tribble(
+  ~reduced, ~expanded,
+  "HIER0", "HIER1",
+  "HIER1", "HIER2",
+  "HIER2", "HIER3",
+  "HIER0", "HIER3"
+) |>
+  pmap_dfr(function(reduced, expanded) {
+
+    fit0 <- schedule_hierarchical_models[[reduced]]
+    fit1 <- schedule_hierarchical_models[[expanded]]
+
+    ll0 <- logLik(fit0)
+    ll1 <- logLik(fit1)
+
+    tibble(
+      reduced = reduced,
+      expanded = expanded,
+      added_parameters =
+        attr(ll1, "df") - attr(ll0, "df"),
+      likelihood_ratio =
+        2 * as.numeric(ll1 - ll0),
+      AIC_change = AIC(fit1) - AIC(fit0),
+      BIC_change = BIC(fit1) - BIC(fit0)
+    )
+  })
+
+knitr::kable(
+  schedule_hierarchical_comparisons,
+  digits = 6
+)
+```
+
+### 7.6E Partial-Pooling Franchise Recovery Estimates
+
+```{r scheduling-franchise-recovery-estimates}
+schedule_franchise_fit <- schedule_hierarchical_models$HIER2
+
+schedule_franchise_random_effects <- lme4::ranef(
+  schedule_franchise_fit,
+  condVar = TRUE
+)
+
+schedule_franchise_fixed_effects <- lme4::fixef(
+  schedule_franchise_fit
+)
+
+schedule_extract_franchise_slopes <- function(
+    location, random_effects, fixed_effects) {
+
+  home <- location == "Home"
+
+  grouping <- if (home) {
+    "home_franchise"
+  } else {
+    "away_franchise"
+  }
+
+  random_term <- if (home) {
+    "home_b2b"
+  } else {
+    "away_b2b"
+  }
+
+  fixed_term <- if (home) {
+    "home_rest_category0 days"
+  } else {
+    "away_rest_category0 days"
+  }
+
+  orientation <- if (home) 1 else -1
+
+  effects <- random_effects[[grouping]]
+
+  population_effect <- orientation *
+    unname(fixed_effects[fixed_term])
+
+  deviations <- orientation *
+    as.numeric(effects[[random_term]])
+
+  tibble(
+    franchise_id = as.integer(rownames(effects)),
+    location = location,
+    population_effect = population_effect,
+    random_deviation = deviations,
+    estimated_penalty = population_effect + deviations
+  )
+}
+
+schedule_franchise_recovery <- map_dfr(
+  c("Home", "Away"),
+  schedule_extract_franchise_slopes,
+  random_effects = schedule_franchise_random_effects,
+  fixed_effects = schedule_franchise_fixed_effects
+) |>
+  left_join(
+    schedule_franchise_labels,
+    by = "franchise_id"
+  ) |>
+  arrange(location, estimated_penalty)
+
+schedule_franchise_heterogeneity <- schedule_franchise_recovery |>
+  group_by(location) |>
+  summarise(
+    franchises = n(),
+    population_effect = first(population_effect),
+    minimum_penalty = min(estimated_penalty),
+    maximum_penalty = max(estimated_penalty),
+    estimated_penalty_range =
+      maximum_penalty - minimum_penalty,
+    sd_franchise_estimates = sd(estimated_penalty),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  schedule_franchise_heterogeneity,
+  digits = 6
+)
+
+knitr::kable(
+  schedule_franchise_recovery |>
+    select(
+      franchise, location, population_effect,
+      random_deviation, estimated_penalty
+    ),
+  digits = 5
+)
+
+schedule_franchise_recovery |>
+  ggplot(aes(
+    estimated_penalty,
+    reorder(franchise, estimated_penalty)
+  )) +
+  geom_vline(
+    aes(xintercept = population_effect),
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2
+  ) +
+  facet_wrap(~ location) +
+  labs(
+    title = "Partial-Pooling Franchise Recovery Penalties",
+    subtitle = "Dashed line: population-level estimated penalty",
+    x = "Estimated own-team B2B effect (points)",
+    y = NULL
+  ) +
+  theme(
+    axis.text.y = element_text(size = 8)
+  )
+```
+
+### 7.6F Temporal Predictive Evaluation
+
+```{r scheduling-hierarchical-prediction}
+schedule_hierarchical_predictive_models <- imap(
+  schedule_hierarchical_random_terms,
+  function(random_terms, model_id) {
+
+    schedule_hierarchical_fit(
+      schedule_hierarchical_formula(
+        random_terms,
+        explanatory = FALSE
+      ),
+      schedule_hierarchical_train,
+      mixed = model_id != "HIER0"
+    )
+  }
+)
+
+schedule_hierarchical_predictions <- imap_dfr(
+  schedule_hierarchical_predictive_models,
+  function(fit, model_id) {
+
+    modes <- if (inherits(fit, "merMod")) {
+      c("Population", "Franchise-specific")
+    } else {
+      "Population"
+    }
+
+    map_dfr(modes, function(mode) {
+
+      predicted <- if (inherits(fit, "merMod")) {
+
+        as.numeric(predict(
+          fit,
+          newdata = schedule_hierarchical_validation,
+          re.form = if (mode == "Population") NA else NULL,
+          allow.new.levels = FALSE
+        ))
+
+      } else {
+
+        as.numeric(predict(
+          fit,
+          newdata = schedule_hierarchical_validation
+        ))
+      }
+
+      tibble(
+        game_id = schedule_hierarchical_validation$game_id,
+        season = schedule_hierarchical_validation$season,
+        game_date = schedule_hierarchical_validation$game_date,
+        model = model_id,
+        prediction_type = mode,
+        actual = schedule_hierarchical_validation$point_margin,
+        predicted_margin = predicted,
+        residual = actual - predicted
+      )
+    })
+  }
+)
+
+schedule_hierarchical_validation_performance <-
+  schedule_hierarchical_predictions |>
+  group_by(model, prediction_type) |>
+  summarise(
+    games = n(),
+    MAE = mean(abs(residual)),
+    RMSE = sqrt(mean(residual^2)),
+    R_squared = 1 -
+      sum(residual^2) /
+      sum((actual - mean(actual))^2),
+    directional_accuracy = mean(
+      if_else(
+        predicted_margin == 0,
+        0.5,
+        as.numeric(sign(predicted_margin) == sign(actual))
+      )
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    RMSE_reduction = RMSE[model == "HIER0"] - RMSE
+  ) |>
+  arrange(RMSE)
+
+knitr::kable(
+  schedule_hierarchical_validation_performance,
+  digits = 7
+)
+
+schedule_hierarchical_predictive_diagnostics <- imap_dfr(
+  schedule_hierarchical_predictive_models,
+  function(fit, model_id) {
+
+    diagnostics <- schedule_mixed_diagnostics(fit)
+
+    tibble(
+      model = model_id,
+      singular = diagnostics$singular,
+      converged = diagnostics$converged
+    )
+  }
+)
+
+knitr::kable(schedule_hierarchical_predictive_diagnostics)
+```
+
+### 7.6G Validation and Persistence
+
+```{r scheduling-hierarchical-checkpoint}
+schedule_hierarchical_checks <- tibble(
+  check = c(
+    "Four explanatory models estimated",
+    "Four predictive models estimated",
+    "Common explanatory estimation populations",
+    "Common predictive estimation populations",
+    "Common validation populations",
+    "All franchises represented",
+    "Complete franchise recovery estimates",
+    "Nonnegative estimated variance components",
+    "Unique model-mode-game predictions",
+    "Finite validation predictions",
+    "Final test seasons excluded"
+  ),
+
+  passed = c(
+    length(schedule_hierarchical_models) == 4,
+
+    length(schedule_hierarchical_predictive_models) == 4,
+
+    all(schedule_hierarchical_performance$games == 17601),
+
+    all(map_int(
+      schedule_hierarchical_predictive_models,
+      function(fit) length(residuals(fit))
+    ) == 17601),
+
+    all(
+      schedule_hierarchical_validation_performance$games == 2278
+    ),
+
+    nrow(schedule_franchise_exposure) == 30,
+
+    nrow(schedule_franchise_recovery) == 60 &&
+      all(is.finite(
+        schedule_franchise_recovery$estimated_penalty
+      )),
+
+    all(schedule_hierarchical_variances$variance >= 0),
+
+    !anyDuplicated(
+      schedule_hierarchical_predictions[
+        c("model", "prediction_type", "game_id")
+      ]
+    ),
+
+    all(is.finite(
+      schedule_hierarchical_predictions$predicted_margin
+    )),
+
+    all(schedule_hierarchical_train$season <= 2020) &&
+      all(
+        schedule_hierarchical_validation$season %in% 2021:2022
+      )
+  )
+)
+
+knitr::kable(schedule_hierarchical_checks)
+
+stopifnot(all(schedule_hierarchical_checks$passed))
+
+saveRDS(
+  list(
+    explanatory_models = schedule_hierarchical_models,
+    predictive_models = schedule_hierarchical_predictive_models,
+    performance = schedule_hierarchical_performance,
+    variance_components = schedule_hierarchical_variances,
+    comparisons = schedule_hierarchical_comparisons,
+    franchise_exposure = schedule_franchise_exposure,
+    franchise_recovery = schedule_franchise_recovery,
+    franchise_heterogeneity = schedule_franchise_heterogeneity,
+    validation_predictions = schedule_hierarchical_predictions,
+    validation_performance =
+      schedule_hierarchical_validation_performance,
+    predictive_diagnostics =
+      schedule_hierarchical_predictive_diagnostics,
+    validation = schedule_hierarchical_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_hierarchical_complete.rds"
+  )
+)
+
+cat(sprintf(
+  "HIERARCHICAL VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_hierarchical_checks$passed),
+  nrow(schedule_hierarchical_checks)
+))
+
+cat("HIERARCHICAL ANALYSIS CHECKPOINT: SAVED\n")
+```
+
+
+
+
+
+## 7.7 Practical Effects and Scheduling Fairness
+
+### 7.7A Reference Scenarios
+
+```{r scheduling-fairness-scenarios}
+schedule_fairness_fit <- schedule_offset_models$D4
+
+schedule_fairness_sigma <- sigma(schedule_fairness_fit)
+
+schedule_fairness_data <- schedule_train
+
+schedule_fairness_scenarios <- c(
+  "Recovery only",
+  "Recovery and circadian"
+)
+
+create_schedule_reference <- function(data, scenario) {
+
+  stopifnot(scenario %in% schedule_fairness_scenarios)
+
+  reference <- data |>
+    mutate(
+      home_rest_category = factor(
+        "1 day",
+        levels = levels(data$home_rest_category)
+      ),
+      away_rest_category = factor(
+        "1 day",
+        levels = levels(data$away_rest_category)
+      )
+    )
+
+  if (scenario == "Recovery and circadian") {
+
+    reference <- reference |>
+      mutate(
+        clock_advance_hours = 0,
+        clock_delay_hours = 0,
+        opp_clock_advance_hours = 0,
+        opp_clock_delay_hours = 0
+      )
+  }
+
+  reference
+}
+
+schedule_fairness_observed_margin <- as.numeric(
+  predict(
+    schedule_fairness_fit,
+    newdata = schedule_fairness_data
+  )
+)
+
+schedule_fairness_game_results <- map_dfr(
+  schedule_fairness_scenarios,
+  function(scenario) {
+
+    reference_data <- create_schedule_reference(
+      schedule_fairness_data,
+      scenario
+    )
+
+    reference_margin <- as.numeric(predict(
+      schedule_fairness_fit,
+      newdata = reference_data
+    ))
+
+    observed_probability <- pnorm(
+      schedule_fairness_observed_margin /
+        schedule_fairness_sigma
+    )
+
+    reference_probability <- pnorm(
+      reference_margin / schedule_fairness_sigma
+    )
+
+    tibble(
+      scenario = scenario,
+      game_id = schedule_fairness_data$game_id,
+      season = schedule_fairness_data$season,
+      game_date = schedule_fairness_data$game_date,
+      home_team_id = schedule_fairness_data$team_id,
+      away_team_id = schedule_fairness_data$opponent_id,
+      actual_margin = schedule_fairness_data$point_margin,
+      home_rest_days = schedule_fairness_data$rest_days,
+      away_rest_days = schedule_fairness_data$opp_rest_days,
+      observed_expected_margin =
+        schedule_fairness_observed_margin,
+      reference_expected_margin = reference_margin,
+      margin_advantage =
+        observed_expected_margin - reference_expected_margin,
+      observed_win_probability = observed_probability,
+      reference_win_probability = reference_probability,
+      win_probability_advantage =
+        observed_win_probability - reference_win_probability
+    )
+  }
+)
+
+schedule_fairness_game_summary <-
+  schedule_fairness_game_results |>
+  group_by(scenario) |>
+  summarise(
+    games = n(),
+    mean_absolute_margin_effect =
+      mean(abs(margin_advantage)),
+    median_absolute_margin_effect =
+      median(abs(margin_advantage)),
+    proportion_above_one_point =
+      mean(abs(margin_advantage) > 1),
+    proportion_above_two_points =
+      mean(abs(margin_advantage) > 2),
+    mean_absolute_probability_change_pp =
+      100 * mean(abs(win_probability_advantage)),
+    proportion_above_five_pp =
+      mean(abs(win_probability_advantage) > 0.05),
+    maximum_absolute_probability_change_pp =
+      100 * max(abs(win_probability_advantage)),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_fairness_game_summary, digits = 6)
+```
+
+### 7.7B Practical Win Probability Effects
+
+```{r scheduling-practical-probability-effects}
+schedule_fairness_coefficients <- coef(
+  schedule_fairness_fit
+)
+
+schedule_practical_effects <- tibble(
+  contrast = c(
+    "Home B2B penalty",
+    "Away B2B penalty",
+    "B2B disadvantage reversal",
+    "Home clock advance versus delay"
+  ),
+
+  margin_effect = c(
+    schedule_fairness_coefficients[
+      "home_rest_category0 days"
+    ],
+
+    -schedule_fairness_coefficients[
+      "away_rest_category0 days"
+    ],
+
+    schedule_fairness_coefficients[
+      "away_rest_category0 days"
+    ] -
+      schedule_fairness_coefficients[
+        "home_rest_category0 days"
+      ],
+
+    schedule_fairness_coefficients[
+      "clock_advance_hours"
+    ] -
+      schedule_fairness_coefficients[
+        "clock_delay_hours"
+      ]
+  )
+)
+
+schedule_probability_effect_curves <- crossing(
+  schedule_practical_effects,
+  baseline_margin = seq(-20, 20, by = 0.25)
+) |>
+  mutate(
+    baseline_probability = pnorm(
+      baseline_margin / schedule_fairness_sigma
+    ),
+
+    adjusted_probability = pnorm(
+      (baseline_margin + margin_effect) /
+        schedule_fairness_sigma
+    ),
+
+    probability_change_pp = 100 * (
+      adjusted_probability - baseline_probability
+    )
+  )
+
+schedule_probability_effect_curves |>
+  filter(baseline_margin %in% c(-10, -5, 0, 5, 10)) |>
+  select(
+    contrast, baseline_margin,
+    margin_effect, probability_change_pp
+  ) |>
+  knitr::kable(digits = 4)
+
+schedule_probability_effect_curves |>
+  ggplot(aes(
+    baseline_margin,
+    probability_change_pp,
+    color = contrast
+  )) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(linewidth = 0.9) +
+  labs(
+    title = "Scheduling Effects on Win Probability",
+    subtitle = "Conditional Gaussian scoring-margin distribution",
+    x = "Expected margin before scheduling adjustment",
+    y = "Win probability change (percentage points)",
+    color = NULL
+  ) +
+  theme(legend.position = "bottom")
+```
+
+### 7.7C Franchise-Season Expected Wins
+
+```{r scheduling-franchise-season-fairness}
+schedule_fairness_team_results <- bind_rows(
+
+  schedule_fairness_game_results |>
+    transmute(
+      scenario, game_id, season, game_date,
+      franchise_id = home_team_id,
+      location = "Home",
+      own_b2b = as.integer(home_rest_days == 0),
+      opponent_b2b = as.integer(away_rest_days == 0),
+      margin_advantage,
+      observed_win_probability,
+      reference_win_probability,
+      expected_win_advantage = win_probability_advantage
+    ),
+
+  schedule_fairness_game_results |>
+    transmute(
+      scenario, game_id, season, game_date,
+      franchise_id = away_team_id,
+      location = "Away",
+      own_b2b = as.integer(away_rest_days == 0),
+      opponent_b2b = as.integer(home_rest_days == 0),
+      margin_advantage = -margin_advantage,
+      observed_win_probability = 1 - observed_win_probability,
+      reference_win_probability = 1 - reference_win_probability,
+      expected_win_advantage = -win_probability_advantage
+    )
+)
+
+schedule_fairness_season_denominators <-
+  schedule_analysis_data |>
+  select(season, game_id, team_id, opponent_id) |>
+  pivot_longer(
+    c(team_id, opponent_id),
+    values_to = "franchise_id"
+  ) |>
+  group_by(season, franchise_id) |>
+  summarise(
+    eligible_games = n(),
+    .groups = "drop"
+  )
+
+schedule_franchise_season_fairness <-
+  schedule_fairness_team_results |>
+  group_by(scenario, season, franchise_id) |>
+  summarise(
+    analyzed_games = n(),
+    own_b2b_games = sum(own_b2b),
+    opponent_b2b_games = sum(opponent_b2b),
+
+    net_b2b_exposure =
+      own_b2b_games - opponent_b2b_games,
+
+    average_margin_advantage =
+      mean(margin_advantage),
+
+    expected_wins_observed =
+      sum(observed_win_probability),
+
+    expected_wins_reference =
+      sum(reference_win_probability),
+
+    expected_wins_gained =
+      sum(expected_win_advantage),
+
+    expected_wins_gained_per_82 =
+      82 * mean(expected_win_advantage),
+
+    .groups = "drop"
+  ) |>
+  left_join(
+    schedule_fairness_season_denominators,
+    by = c("season", "franchise_id")
+  ) |>
+  left_join(
+    schedule_franchise_labels,
+    by = "franchise_id"
+  ) |>
+  mutate(
+    coverage = analyzed_games / eligible_games
+  )
+
+schedule_fairness_distribution <-
+  schedule_franchise_season_fairness |>
+  group_by(scenario) |>
+  summarise(
+    franchise_seasons = n(),
+    mean_expected_wins = mean(expected_wins_gained),
+    sd_expected_wins = sd(expected_wins_gained),
+    minimum_expected_wins = min(expected_wins_gained),
+    percentile_05 = quantile(expected_wins_gained, 0.05),
+    median_expected_wins = median(expected_wins_gained),
+    percentile_95 = quantile(expected_wins_gained, 0.95),
+    maximum_expected_wins = max(expected_wins_gained),
+    median_coverage = median(coverage),
+    minimum_coverage = min(coverage),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_fairness_distribution, digits = 6)
+
+schedule_fairness_extremes <- bind_rows(
+
+  schedule_franchise_season_fairness |>
+    group_by(scenario) |>
+    slice_min(expected_wins_gained, n = 5,
+              with_ties = FALSE) |>
+    mutate(category = "Most disadvantaged"),
+
+  schedule_franchise_season_fairness |>
+    group_by(scenario) |>
+    slice_max(expected_wins_gained, n = 5,
+              with_ties = FALSE) |>
+    mutate(category = "Most advantaged")
+) |>
+  ungroup()
+
+knitr::kable(
+  schedule_fairness_extremes |>
+    select(
+      scenario, category, season, franchise,
+      analyzed_games, net_b2b_exposure,
+      expected_wins_gained, coverage
+    ),
+  digits = 5
+)
+```
+
+### 7.7D Historical Scheduling Fairness
+
+```{r scheduling-historical-fairness}
+schedule_annual_fairness <-
+  schedule_franchise_season_fairness |>
+  group_by(scenario, season) |>
+  summarise(
+    franchises = n(),
+    mean_expected_wins = mean(expected_wins_gained),
+    sd_expected_wins = sd(expected_wins_gained),
+
+    sd_expected_wins_per_82 =
+      sd(expected_wins_gained_per_82),
+
+    maximum_advantage = max(expected_wins_gained),
+    maximum_disadvantage = min(expected_wins_gained),
+
+    competitive_range =
+      maximum_advantage - maximum_disadvantage,
+
+    competitive_range_per_82 =
+      max(expected_wins_gained_per_82) -
+      min(expected_wins_gained_per_82),
+
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_annual_fairness, digits = 5)
+
+schedule_annual_fairness |>
+  ggplot(aes(season, competitive_range_per_82,
+             color = scenario)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = seq(2006, 2020, 2)) +
+  labs(
+    title = "Historical Scheduling Inequality",
+    subtitle = "Range between most advantaged and disadvantaged franchises",
+    x = "Season",
+    y = "Expected-win range per 82 analyzed games",
+    color = NULL
+  ) +
+  theme(legend.position = "bottom")
+
+schedule_fairness_heatmap <-
+  schedule_franchise_season_fairness |>
+  filter(scenario == "Recovery and circadian")
+
+schedule_fairness_heatmap |>
+  ggplot(aes(
+    factor(season),
+    franchise,
+    fill = expected_wins_gained
+  )) +
+  geom_tile(color = "white", linewidth = 0.2) +
+  scale_fill_gradient2(
+    low = "#B2182B",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0
+  ) +
+  labs(
+    title = "Franchise-Season Scheduling Advantages",
+    subtitle = "Recovery and circadian reference scenario",
+    x = "Season",
+    y = NULL,
+    fill = "Expected\nwins gained"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  )
+```
+
+### 7.7E Scheduling Exposure and Competitive Burden
+
+```{r scheduling-exposure-burden}
+schedule_fairness_exposure_correlations <-
+  schedule_franchise_season_fairness |>
+  group_by(scenario) |>
+  summarise(
+    franchise_seasons = n(),
+
+    pearson_correlation = cor(
+      net_b2b_exposure,
+      expected_wins_gained
+    ),
+
+    spearman_correlation = cor(
+      net_b2b_exposure,
+      expected_wins_gained,
+      method = "spearman"
+    ),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  schedule_fairness_exposure_correlations,
+  digits = 6
+)
+
+schedule_franchise_season_fairness |>
+  ggplot(aes(
+    net_b2b_exposure,
+    expected_wins_gained
+  )) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_point(
+    color = "#2166AC",
+    alpha = 0.5,
+    size = 1.6
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = FALSE,
+    color = "gray30"
+  ) +
+  facet_wrap(~ scenario) +
+  labs(
+    title = "Recovery Exposure and Expected-Win Disadvantage",
+    subtitle = "Model-implied association across franchise-seasons",
+    x = "Own B2B games minus opponent B2B games",
+    y = "Expected wins gained or lost"
+  )
+```
+
+### 7.7F Fairness Estimation Uncertainty
+
+```{r scheduling-fairness-uncertainty}
+schedule_fairness_beta <- coef(schedule_fairness_fit)
+
+schedule_fairness_V <- schedule_offset_hac[
+  names(schedule_fairness_beta),
+  names(schedule_fairness_beta),
+  drop = FALSE
+]
+
+schedule_fairness_X <- model.matrix(
+  schedule_fairness_fit
+)
+
+schedule_fairness_gradient <- function(scenario) {
+
+  reference <- create_schedule_reference(
+    schedule_fairness_data,
+    scenario
+  )
+
+  reference_X <- model.matrix(
+    delete.response(terms(schedule_fairness_fit)),
+    data = reference,
+    contrasts.arg = schedule_fairness_fit$contrasts,
+    xlev = schedule_fairness_fit$xlevels
+  )
+
+  stopifnot(identical(
+    colnames(schedule_fairness_X),
+    colnames(reference_X)
+  ))
+
+  observed_mu <- schedule_fairness_observed_margin
+
+  reference_mu <- as.numeric(predict(
+    schedule_fairness_fit,
+    newdata = reference
+  ))
+
+  G <- schedule_fairness_X *
+    as.numeric(
+      dnorm(observed_mu / schedule_fairness_sigma) /
+        schedule_fairness_sigma
+    ) -
+    reference_X *
+    as.numeric(
+      dnorm(reference_mu / schedule_fairness_sigma) /
+        schedule_fairness_sigma
+    )
+
+  home_groups <- paste(
+    schedule_fairness_data$season,
+    schedule_fairness_data$team_id,
+    sep = "_"
+  )
+
+  away_groups <- paste(
+    schedule_fairness_data$season,
+    schedule_fairness_data$opponent_id,
+    sep = "_"
+  )
+
+  aggregated_G <- rowsum(
+    rbind(G, -G),
+    group = c(home_groups, away_groups)
+  )
+
+  se <- sqrt(pmax(
+    0,
+    rowSums(
+      (aggregated_G %*% schedule_fairness_V) *
+        aggregated_G
+    )
+  ))
+
+  tibble(
+    group_key = rownames(aggregated_G),
+    robust_se = as.numeric(se)
+  ) |>
+    separate(
+      group_key,
+      into = c("season", "franchise_id"),
+      sep = "_",
+      convert = TRUE
+    ) |>
+    mutate(scenario = scenario)
+}
+
+schedule_fairness_uncertainty <- map_dfr(
+  schedule_fairness_scenarios,
+  schedule_fairness_gradient
+)
+
+schedule_franchise_season_fairness <-
+  schedule_franchise_season_fairness |>
+  left_join(
+    schedule_fairness_uncertainty,
+    by = c("scenario", "season", "franchise_id")
+  ) |>
+  mutate(
+    lower = expected_wins_gained -
+      qnorm(0.975) * robust_se,
+
+    upper = expected_wins_gained +
+      qnorm(0.975) * robust_se
+  )
+
+schedule_fairness_uncertainty_summary <-
+  schedule_franchise_season_fairness |>
+  group_by(scenario) |>
+  summarise(
+    median_robust_se = median(robust_se),
+    mean_interval_width = mean(upper - lower),
+    intervals_excluding_zero =
+      sum(lower > 0 | upper < 0),
+    total_franchise_seasons = n(),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  schedule_fairness_uncertainty_summary,
+  digits = 6
+)
+```
+
+### 7.7G Validation and Persistence
+
+```{r scheduling-fairness-checkpoint}
+schedule_fairness_balance <-
+  schedule_fairness_team_results |>
+  group_by(scenario, season) |>
+  summarise(
+    net_expected_wins = sum(expected_win_advantage),
+    net_margin_advantage = sum(margin_advantage),
+    .groups = "drop"
+  )
+
+schedule_fairness_checks <- tibble(
+  check = c(
+    "Two reference scenarios evaluated",
+    "Common game populations",
+    "Unique scenario-game observations",
+    "Two franchise records per game",
+    "Valid observed win probabilities",
+    "Valid reference win probabilities",
+    "Expected-win effects balance within season",
+    "Margin effects balance within season",
+    "All 450 franchise-seasons represented per scenario",
+    "Valid franchise-season coverage",
+    "Finite uncertainty estimates",
+    "Training-only fairness analysis"
+  ),
+
+  passed = c(
+    n_distinct(schedule_fairness_game_results$scenario) == 2,
+
+    nrow(schedule_fairness_game_results) == 2 * 17601,
+
+    !anyDuplicated(
+      schedule_fairness_game_results[c("scenario", "game_id")]
+    ),
+
+    nrow(schedule_fairness_team_results) ==
+      2 * nrow(schedule_fairness_game_results),
+
+    all(
+      schedule_fairness_game_results$observed_win_probability >= 0 &
+      schedule_fairness_game_results$observed_win_probability <= 1
+    ),
+
+    all(
+      schedule_fairness_game_results$reference_win_probability >= 0 &
+      schedule_fairness_game_results$reference_win_probability <= 1
+    ),
+
+    max(abs(schedule_fairness_balance$net_expected_wins)) < 1e-8,
+
+    max(abs(schedule_fairness_balance$net_margin_advantage)) < 1e-8,
+
+    nrow(schedule_franchise_season_fairness) == 900,
+
+    all(schedule_franchise_season_fairness$coverage > 0 &
+          schedule_franchise_season_fairness$coverage <= 1),
+
+    all(is.finite(
+      schedule_franchise_season_fairness$robust_se
+    )),
+
+    all(schedule_fairness_game_results$season <= 2020)
+  )
+)
+
+knitr::kable(schedule_fairness_checks)
+stopifnot(all(schedule_fairness_checks$passed))
+
+saveRDS(
+  list(
+    reference_scenarios = schedule_fairness_scenarios,
+    residual_sd = schedule_fairness_sigma,
+    game_results = schedule_fairness_game_results,
+    game_summary = schedule_fairness_game_summary,
+    practical_effects = schedule_practical_effects,
+    probability_curves = schedule_probability_effect_curves,
+    team_results = schedule_fairness_team_results,
+    franchise_season_results =
+      schedule_franchise_season_fairness,
+    distribution = schedule_fairness_distribution,
+    extremes = schedule_fairness_extremes,
+    annual_fairness = schedule_annual_fairness,
+    exposure_correlations =
+      schedule_fairness_exposure_correlations,
+    uncertainty_summary =
+      schedule_fairness_uncertainty_summary,
+    balance = schedule_fairness_balance,
+    validation = schedule_fairness_checks
+  ),
+  file.path(
+    schedule_paths$output,
+    "checkpoints",
+    "07_fairness_complete.rds"
+  )
+)
+
+cat(sprintf(
+  "SCHEDULING FAIRNESS VALIDATION: %d / %d CHECKS PASSED\n",
+  sum(schedule_fairness_checks$passed),
+  nrow(schedule_fairness_checks)
+))
+
+cat("SCHEDULING FAIRNESS CHECKPOINT: SAVED\n")
+```
+
+## 7.8 Research Synthesis and Persistence
+
+### 7.8A Consolidated Research Results
+
+```{r scheduling-final-results}
+schedule_final_results <- list(
+  population = schedule_population_coverage,
+  regression = schedule_regression_performance,
+  comparable_R_squared = schedule_common_r_squared,
+  incremental_contributions = schedule_incremental_results,
+  omnibus_inference = schedule_omnibus_inference,
+  conditional_inference = schedule_conditional_inference,
+  robust_contrasts = schedule_contrast_results,
+  bandwidth_sensitivity = schedule_bandwidth_sensitivity,
+  specification_sensitivity = schedule_contrast_sensitivity,
+  nonlinear_performance = schedule_gam_performance,
+  nonlinear_validation = schedule_gam_validation_performance,
+  nonlinear_recovery = schedule_rest_effect_table,
+  interaction_inference = schedule_interaction_inference,
+  interaction_validation = schedule_interaction_validation_performance,
+  hierarchical_performance = schedule_hierarchical_performance,
+  hierarchical_variances = schedule_hierarchical_variances,
+  hierarchical_validation = schedule_hierarchical_validation_performance,
+  franchise_heterogeneity = schedule_franchise_heterogeneity,
+  fairness_game_summary = schedule_fairness_game_summary,
+  fairness_distribution = schedule_fairness_distribution,
+  fairness_extremes = schedule_fairness_extremes,
+  fairness_annual = schedule_annual_fairness,
+  fairness_franchise_seasons = schedule_franchise_season_fairness,
+  fairness_uncertainty = schedule_fairness_uncertainty_summary,
+  fairness_exposure = schedule_fairness_exposure_correlations
+)
+
+schedule_final_inventory <- imap_dfr(
+  schedule_final_results,
+  function(result_data, object_name) {
+
+    rds_path <- file.path(
+      schedule_paths$output, "tables",
+      paste0(object_name, ".rds")
+    )
+
+    csv_path <- sub("\\.rds$", ".csv", rds_path)
+
+    saveRDS(result_data, rds_path)
+    readr::write_csv(result_data, csv_path)
+
+    restored_data <- readRDS(rds_path)
+
+    verification_passed <- identical(
+      result_data, restored_data
+    )
+
+    tibble(
+      object = object_name,
+      rows = nrow(result_data),
+      columns = ncol(result_data),
+      saved = file.exists(rds_path),
+      verified = verification_passed,
+      csv_saved = file.exists(csv_path),
+      size_MB = file.info(rds_path)$size / 1024^2
+    )
+  }
+)
+
+knitr::kable(schedule_final_inventory, digits = 4)
+
+stopifnot(
+  all(schedule_final_inventory$saved),
+  all(schedule_final_inventory$verified),
+  all(schedule_final_inventory$csv_saved)
+)
+```
+
+### 7.8B Checkpoint and Validation Inventory
+
+```{r scheduling-final-checkpoint-inventory}
+schedule_checkpoint_names <- c(
+  "07_initialization.rds",
+  "07_analysis_population.rds",
+  "07_nested_regressions.rds",
+  "07_statistical_inference.rds",
+  "07_nonlinear_fitted.rds",
+  "07_nonlinear_complete.rds",
+  "07_interactions_complete.rds",
+  "07_hierarchical_fitted.rds",
+  "07_hierarchical_complete.rds",
+  "07_fairness_complete.rds"
+)
+
+schedule_checkpoint_files <- file.path(
+  schedule_paths$output,
+  "checkpoints",
+  schedule_checkpoint_names
+)
+
+schedule_checkpoint_inventory <- tibble(
+  checkpoint = schedule_checkpoint_names,
+  available = file.exists(schedule_checkpoint_files),
+  size_MB = file.info(schedule_checkpoint_files)$size / 1024^2
+)
+
+schedule_section_validation <- bind_rows(
+  schedule_initialization_checks |> mutate(section = "7.1A"),
+  schedule_population_checks |> mutate(section = "7.1B-E"),
+  schedule_regression_checks |> mutate(section = "7.2"),
+  schedule_inference_checks |> mutate(section = "7.3"),
+  schedule_nonlinear_checks |> mutate(section = "7.4"),
+  schedule_interaction_checks |> mutate(section = "7.5"),
+  schedule_hierarchical_checks |> mutate(section = "7.6"),
+  schedule_fairness_checks |> mutate(section = "7.7")
+)
+
+schedule_validation_summary <- schedule_section_validation |>
+  group_by(section) |>
+  summarise(
+    checks = n(),
+    passed = sum(passed),
+    all_passed = all(passed),
+    .groups = "drop"
+  )
+
+knitr::kable(schedule_checkpoint_inventory, digits = 3)
+knitr::kable(schedule_validation_summary)
+
+stopifnot(
+  all(schedule_checkpoint_inventory$available),
+  all(schedule_section_validation$passed)
+)
+```
+
+### 7.8C Reusable Inference Functions
+
+```{r scheduling-save-functions}
+schedule_function_names <- c(
+  "schedule_rest_category",
+  "schedule_complete_population",
+  "schedule_regression_metrics",
+  "schedule_calendar_hac",
+  "schedule_joint_wald",
+  "schedule_wild_bootstrap",
+  "schedule_robust_contrast",
+  "schedule_gam_nobs",
+  "schedule_smooth_curve"
+)
+
+schedule_reusable_functions <- mget(
+  schedule_function_names,
+  envir = environment(),
+  inherits = TRUE
+)
+
+stopifnot(all(map_lgl(
+  schedule_reusable_functions, is.function
+)))
+
+dir.create(
+  file.path(schedule_paths$output, "functions"),
+  recursive = TRUE, showWarnings = FALSE
+)
+
+saveRDS(
+  schedule_reusable_functions,
+  file.path(
+    schedule_paths$output,
+    "functions", "scheduling_functions.rds"
+  )
+)
+
+saveRDS(
+  schedule_feature_groups,
+  file.path(
+    schedule_paths$output,
+    "models", "scheduling_feature_groups.rds"
+  )
+)
+```
+
+### 7.8D Final Research Manifest
+
+```{r scheduling-final-manifest}
+schedule_final_manifest <- list(
+  phase = "07_scheduling_effects",
+  completed_at = Sys.time(),
+  sport = "NBA",
+  training_seasons = 2006:2020,
+  validation_seasons = 2021:2022,
+  final_test_seasons = 2023:2025,
+  primary_quality_model = "H4",
+  primary_explanatory_model = "D4",
+  primary_fairness_specification = "D4 offset",
+  training_games = nrow(schedule_train),
+  validation_games = nrow(schedule_validation),
+  primary_HAC_bandwidth = 14,
+  bootstrap_repetitions = 1999,
+  primary_significance_level = 0.05,
+  feature_groups = schedule_feature_groups,
+  result_inventory = schedule_final_inventory,
+  checkpoint_inventory = schedule_checkpoint_inventory,
+  validation_summary = schedule_validation_summary,
+  validation = schedule_section_validation
+)
+
+saveRDS(
+  schedule_final_manifest,
+  file.path(
+    schedule_paths$output,
+    "scheduling_manifest.rds"
+  )
+)
+
+readr::write_csv(
+  schedule_section_validation,
+  file.path(
+    schedule_paths$output,
+    "tables", "phase07_validation.csv"
+  )
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(schedule_paths$output, "session_info.txt")
+)
+
+cat(
+  "Research tables saved:", nrow(schedule_final_inventory), "\n",
+  "Research tables verified:", sum(schedule_final_inventory$verified), "\n",
+  "Checkpoints available:", sum(schedule_checkpoint_inventory$available), "\n",
+  "Reusable functions:", length(schedule_reusable_functions), "\n",
+  "Validation checks passed:", sum(schedule_section_validation$passed),
+  "/", nrow(schedule_section_validation), "\n"
+)
+```
+
+### 7.8E Complete Workspace Checkpoint
+
+```{r scheduling-workspace-checkpoint}
+schedule_workspace_root <- if (nzchar(Sys.getenv("LOCALAPPDATA"))) {
+  file.path(Sys.getenv("LOCALAPPDATA"), "sports_scheduling", "checkpoints")
+} else {
+  path.expand("~/sports_scheduling_checkpoints")
+}
+
+dir.create(
+  schedule_workspace_root,
+  recursive = TRUE, showWarnings = FALSE
+)
+
+schedule_workspace_path <- file.path(
+  schedule_workspace_root,
+  "phase07_complete.RData"
+)
+
+schedule_workspace_temp <- paste0(schedule_workspace_path, ".tmp")
+schedule_workspace_start <- proc.time()[["elapsed"]]
+
+schedule_workspace_objects <- ls(
+  envir = .GlobalEnv, all.names = TRUE
+)
+
+cat("Saving Phase 07 workspace...\n")
+flush.console()
+
+save(
+  list = schedule_workspace_objects,
+  envir = .GlobalEnv,
+  file = schedule_workspace_temp,
+  compress = "gzip"
+)
+
+stopifnot(file.info(schedule_workspace_temp)$size > 0)
+
+if (file.exists(schedule_workspace_path)) {
+  stopifnot(file.copy(
+    schedule_workspace_path,
+    paste0(schedule_workspace_path, ".previous"),
+    overwrite = TRUE
+  ))
+  stopifnot(file.remove(schedule_workspace_path))
+}
+
+stopifnot(file.rename(
+  schedule_workspace_temp,
+  schedule_workspace_path
+))
+
+schedule_workspace_summary <- tibble(
+  workspace_objects = length(schedule_workspace_objects),
+  checkpoint_exists = file.exists(schedule_workspace_path),
+  checkpoint_size_MB =
+    file.info(schedule_workspace_path)$size / 1024^2,
+  elapsed_seconds =
+    proc.time()[["elapsed"]] - schedule_workspace_start
+)
+
+knitr::kable(schedule_workspace_summary, digits = 3)
+
+writeLines(
+  schedule_workspace_path,
+  file.path(
+    schedule_paths$output,
+    "workspace_checkpoint_path.txt"
+  )
+)
+
+cat("\n=============================================\n")
+cat("PHASE 07: SCHEDULING EFFECTS COMPLETE\n")
+cat("=============================================\n")
+cat("Research results saved and verified.\n")
+cat("Workspace checkpoint saved.\n")
+cat("Final test seasons remain untouched.\n")
+cat("Next phase: 08 - Player Workload and Rotation Effects.\n")
+cat("=============================================\n")
+```
+

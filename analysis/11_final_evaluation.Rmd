@@ -1,0 +1,2302 @@
+---
+title: "11 - Final Held-Out Evaluation"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+# 11.1 Initialization
+
+```{r}
+library(tidyverse)
+library(here)
+library(glmnet)
+library(ranger)
+library(xgboost)
+
+set.seed(534)
+
+final_paths <- list(
+  data = here("data", "processed", "nba"),
+  reference = here("data", "processed", "reference"),
+  ratings = here("results", "nba", "ratings"),
+  scheduling = here("results", "nba", "scheduling"),
+  predictive = here("results", "nba", "predictive"),
+  pcs = here("results", "nba", "pcs"),
+  output = here("results", "nba", "final")
+)
+
+for (folder in c("tables", "models", "checkpoints", "functions")) {
+  dir.create(
+    file.path(final_paths$output, folder),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+final_read <- function(component, path) {
+  readRDS(file.path(final_paths[[component]], path))
+}
+```
+
+## 11.1.1 Recover Phase Manifests
+
+```{r}
+final_manifests <- list(
+  ratings = final_read(
+    "ratings",
+    "ratings_manifest.rds"
+  ),
+  scheduling = final_read(
+    "scheduling",
+    "scheduling_manifest.rds"
+  ),
+  predictive = final_read(
+    "predictive",
+    "predictive_manifest.rds"
+  ),
+  pcs = final_read(
+    "pcs",
+    "pcs_manifest.rds"
+  )
+)
+
+imap_dfr(
+  final_manifests,
+  function(manifest, component_id) {
+    tibble(
+      component = component_id,
+      phase = manifest$phase,
+      checks = nrow(manifest$validation),
+      passed = sum(manifest$validation$passed)
+    )
+  }
+) |>
+  knitr::kable()
+```
+
+## 11.1.2 Freeze Temporal Partitions
+
+```{r}
+final_training_seasons <- 2006:2020
+final_validation_seasons <- 2021:2022
+final_test_seasons <- 2023:2025
+
+final_temporal_design <- tibble(
+  partition = c(
+    "Training",
+    "Validation",
+    "Final test"
+  ),
+  first_season = c(2006, 2021, 2023),
+  last_season = c(2020, 2022, 2025),
+  seasons = c(15, 2, 3)
+)
+
+knitr::kable(final_temporal_design)
+
+stopifnot(
+  all(map_lgl(
+    final_manifests,
+    function(manifest) {
+      identical(
+        as.integer(manifest$training_seasons),
+        final_training_seasons
+      ) &&
+      identical(
+        as.integer(manifest$validation_seasons),
+        final_validation_seasons
+      ) &&
+      identical(
+        as.integer(manifest$final_test_seasons),
+        final_test_seasons
+      )
+    }
+  ))
+)
+```
+
+## 11.1.3 Recover Predictive Specifications
+
+```{r}
+final_design <- final_read(
+  "predictive",
+  "models/predictive_design.rds"
+)
+
+final_model_bundle <- final_read(
+  "predictive",
+  "models/predictive_models.rds"
+)
+
+final_predictive_functions <- final_read(
+  "predictive",
+  "functions/predictive_functions.rds"
+)
+
+final_validation_performance <- final_read(
+  "predictive",
+  "tables/performance.rds"
+)
+
+final_validation_performance |>
+  arrange(RMSE) |>
+  knitr::kable(digits = 6)
+
+final_manifests$predictive$primary_predictive_model
+
+final_model_bundle$elastic_parameters
+final_model_bundle$forest_parameters
+final_model_bundle$boost_parameters
+```
+
+## 11.1.4 Rating Recovery Inventory
+
+```{r}
+final_rating_files <- list.files(
+  final_paths$ratings,
+  pattern = "\\.rds$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+final_rating_inventory <- tibble(
+  file = substring(
+    final_rating_files,
+    nchar(final_paths$ratings) + 2
+  ),
+  size_MB = file.info(final_rating_files)$size / 1024^2
+)
+
+knitr::kable(
+  final_rating_inventory,
+  digits = 3
+)
+
+final_manifests$ratings$model_designation
+
+final_manifests$ratings$model_registry
+
+final_manifests$ratings$functions
+```
+
+## 11.1.5 Source Function Inventory
+
+```{r}
+final_rating_source <- readLines(
+  here("analysis", "06_dynamic_team_ratings.Rmd"),
+  warn = FALSE
+)
+
+final_function_lines <- grep(
+  "<-\\s*function\\s*\\(",
+  final_rating_source,
+  perl = TRUE
+)
+
+final_function_inventory <- tibble(
+  line = final_function_lines,
+  definition = trimws(
+    final_rating_source[final_function_lines]
+  )
+)
+
+final_function_inventory |>
+  filter(
+    grepl(
+      "adaptive|recursive|extended|continuous|rating|margin",
+      definition,
+      ignore.case = TRUE
+    )
+  ) |>
+  knitr::kable()
+
+gc()
+```
+
+# 11.2 Frozen Rating Engine Recovery
+
+## 11.2.1 Recover H4 Parameters
+
+```{r}
+final_phase06_workspace <- file.path(
+  Sys.getenv("LOCALAPPDATA"),
+  "sports_scheduling",
+  "checkpoints",
+  "phase06_complete.RData"
+)
+
+final_parameter_path <- file.path(
+  final_paths$output,
+  "models",
+  "H4_frozen_parameters.rds"
+)
+
+if (!file.exists(final_parameter_path)) {
+
+  stopifnot(file.exists(final_phase06_workspace))
+
+  recovery_env <- new.env()
+
+  load(
+    final_phase06_workspace,
+    envir = recovery_env
+  )
+
+  stopifnot(
+    exists(
+      "adaptive_home_final_parameters",
+      envir = recovery_env,
+      inherits = FALSE
+    )
+  )
+
+  final_H4_parameters <-
+    recovery_env$adaptive_home_final_parameters$H4
+
+  saveRDS(
+    final_H4_parameters,
+    final_parameter_path
+  )
+
+  rm(recovery_env)
+  gc()
+}
+
+final_H4_parameters <- readRDS(
+  final_parameter_path
+)
+
+as_tibble_row(final_H4_parameters) |>
+  knitr::kable(digits = 12)
+```
+
+## 11.2.2 Recover Original Functions
+
+```{r}
+final_extract_function <- function(
+    function_name,
+    source_lines) {
+
+  start <- grep(
+    paste0(
+      "^",
+      function_name,
+      "\\s*<-\\s*function\\s*\\("
+    ),
+    source_lines,
+    perl = TRUE
+  )
+
+  stopifnot(length(start) == 1)
+
+  end <- which(
+    seq_along(source_lines) > start &
+      source_lines == "}"
+  )[1]
+
+  stopifnot(!is.na(end))
+
+  expression <- parse(
+    text = source_lines[start:end]
+  )
+
+  stopifnot(length(expression) == 1)
+
+  eval(expression, envir = .GlobalEnv)
+
+  get(function_name, envir = .GlobalEnv)
+}
+
+final_required_functions <- c(
+  "prepare_continuous_margin_data",
+  "aggregate_adaptive_home_updates",
+  "run_adaptive_home"
+)
+
+final_rating_engine <- setNames(
+  map(
+    final_required_functions,
+    final_extract_function,
+    source_lines = final_rating_source
+  ),
+  final_required_functions
+)
+
+tibble(
+  function_name = names(final_rating_engine),
+  recovered = map_lgl(
+    final_rating_engine,
+    is.function
+  )
+) |>
+  knitr::kable()
+```
+
+## 11.2.3 Development Rating Reconstruction
+
+```{r}
+final_development_games <- final_read(
+  "ratings",
+  "historical/nba_rating_development.rds"
+)
+
+final_team_ids <- sort(unique(c(
+  final_development_games$home_team_id,
+  final_development_games$away_team_id
+)))
+
+final_development_prepared <-
+  prepare_continuous_margin_data(
+    games = final_development_games,
+    team_ids = final_team_ids,
+    outcome_delay_hours = 3
+  )
+
+final_H4_development <- do.call(
+  run_adaptive_home,
+  c(
+    list(
+      prepared_data = final_development_prepared
+    ),
+    final_H4_parameters[
+      setdiff(
+        names(final_H4_parameters),
+        "initial_rating"
+      )
+    ]
+  )
+)
+
+final_reconstructed_ratings <-
+  final_development_prepared$games |>
+  transmute(
+    game_id,
+    season,
+    season_type,
+    neutral_site,
+    partition,
+    home_rating_pre =
+      final_H4_development$home_rating_pre,
+    away_rating_pre =
+      final_H4_development$away_rating_pre,
+    home_advantage_pre =
+      final_H4_development$home_advantage_pre,
+    predicted_margin =
+      final_H4_development$expected_margin,
+    predicted_home_probability =
+      final_H4_development$probabilities
+  )
+
+final_reconstructed_ratings |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    mean_home_advantage =
+      mean(home_advantage_pre),
+    mean_predicted_margin =
+      mean(predicted_margin),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 8)
+```
+
+## 11.2.4 Verify Original H4 Forecasts
+
+```{r}
+final_original_H4 <- final_read(
+  "ratings",
+  "prediction/adaptive_home_validation_forecasts.rds"
+) |>
+  filter(model == "H4")
+
+final_rating_recovery <-
+  final_reconstructed_ratings |>
+  inner_join(
+    final_original_H4 |>
+      select(
+        game_id,
+        home_rating_pre,
+        away_rating_pre,
+        home_advantage_pre,
+        predicted_margin,
+        predicted_home_probability
+      ),
+    by = "game_id",
+    suffix = c("_recovered", "_original")
+  )
+
+final_rating_quantities <- c(
+  "home_rating_pre",
+  "away_rating_pre",
+  "home_advantage_pre",
+  "predicted_margin",
+  "predicted_home_probability"
+)
+
+final_rating_recovery_checks <- map_dfr(
+  final_rating_quantities,
+  function(quantity_id) {
+
+    maximum_error <- max(abs(
+      final_rating_recovery[[
+        paste0(quantity_id, "_recovered")
+      ]] -
+      final_rating_recovery[[
+        paste0(quantity_id, "_original")
+      ]]
+    ))
+
+    tibble(
+      quantity = quantity_id,
+      maximum_error = maximum_error,
+      passed = maximum_error < 1e-9
+    )
+  }
+)
+
+knitr::kable(
+  final_rating_recovery_checks,
+  digits = 12
+)
+
+stopifnot(
+  nrow(final_rating_recovery) == nrow(final_original_H4),
+  nrow(final_rating_recovery) == 2310,
+  all(final_rating_recovery_checks$passed)
+)
+```
+
+## 11.2.5 Persistence
+
+```{r}
+saveRDS(
+  list(
+    parameters = final_H4_parameters,
+    team_ids = final_team_ids,
+    functions = final_rating_engine,
+    recovery_checks = final_rating_recovery_checks
+  ),
+  file.path(
+    final_paths$output,
+    "checkpoints",
+    "11_rating_engine_verified.rds"
+  )
+)
+
+gc()
+```
+
+# 11.3 Chronological Test Rating Reconstruction
+
+## 11.3.1 Recover Full Game History
+
+```{r}
+final_team_games <- final_read(
+  "data",
+  "nba_team_games.rds"
+)
+
+final_rating_games <- final_team_games |>
+  filter(
+    is_home == 1,
+    as.character(game_id) != "271219001",
+    season %in% 2006:2025
+  ) |>
+  transmute(
+    game_id,
+    season,
+    season_type,
+    game_date,
+    game_date_time,
+    neutral_site,
+
+    home_team_id = team_id,
+    away_team_id = opponent_id,
+
+    home_team_name = team_name,
+    away_team_name = opponent_name,
+
+    home_points = points,
+    away_points = points_allowed,
+
+    home_margin = point_margin,
+    home_win = as.integer(win),
+
+    home_rest_days = rest_days,
+    away_rest_days = opp_rest_days,
+
+    home_b2b = back_to_back,
+    away_b2b = opp_back_to_back,
+
+    home_games_last_7d = games_last_7d,
+    away_games_last_7d = opp_games_last_7d,
+
+    home_travel_miles = travel_distance_miles,
+    away_travel_miles = opp_travel_distance_miles,
+
+    home_clock_advance = clock_advance_hours,
+    home_clock_delay = clock_delay_hours,
+
+    away_clock_advance = opp_clock_advance_hours,
+    away_clock_delay = opp_clock_delay_hours
+  ) |>
+  arrange(game_date_time, game_id) |>
+  mutate(
+    game_sequence = row_number(),
+
+    partition = case_when(
+      season %in% final_training_seasons ~ "training",
+      season %in% final_validation_seasons ~ "validation",
+      season %in% final_test_seasons ~ "test"
+    ),
+
+    .before = 1
+  )
+
+final_rating_games |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    regular_season = sum(season_type == 2),
+    other_games = sum(season_type != 2),
+    neutral_games = sum(neutral_site),
+    .groups = "drop"
+  ) |>
+  knitr::kable()
+
+stopifnot(
+  !anyDuplicated(final_rating_games$game_id),
+
+  all(is.finite(final_rating_games$home_margin)),
+
+  identical(
+    final_rating_games$game_id[
+      final_rating_games$season <= 2022
+    ],
+    final_development_prepared$games$game_id
+  ),
+
+  setequal(
+    unique(c(
+      final_rating_games$home_team_id,
+      final_rating_games$away_team_id
+    )),
+    final_team_ids
+  )
+)
+```
+
+## 11.3.2 Frozen Chronological Rating Updates
+
+```{r}
+final_full_prepared <- prepare_continuous_margin_data(
+  games = final_rating_games,
+  team_ids = final_team_ids,
+  outcome_delay_hours = 3
+)
+
+final_H4_full <- do.call(
+  run_adaptive_home,
+  c(
+    list(
+      prepared_data = final_full_prepared
+    ),
+    final_H4_parameters[
+      setdiff(
+        names(final_H4_parameters),
+        "initial_rating"
+      )
+    ]
+  )
+)
+
+final_full_ratings <- final_full_prepared$games |>
+  transmute(
+    game_id,
+    season,
+    season_type,
+    game_date,
+    neutral_site,
+    partition,
+
+    quality_home =
+      final_H4_full$home_rating_pre,
+
+    quality_away =
+      final_H4_full$away_rating_pre,
+
+    quality_difference =
+      quality_home - quality_away,
+
+    adaptive_home_advantage =
+      final_H4_full$home_advantage_pre,
+
+    quality_expected_margin =
+      final_H4_full$expected_margin,
+
+    quality_win_probability =
+      final_H4_full$probabilities
+  )
+```
+
+## 11.3.3 Historical Invariance
+
+```{r}
+final_development_comparison <- final_full_ratings |>
+  filter(season <= 2022) |>
+  inner_join(
+    final_reconstructed_ratings |>
+      select(
+        game_id,
+        home_rating_pre,
+        away_rating_pre,
+        home_advantage_pre,
+        predicted_margin,
+        predicted_home_probability
+      ),
+    by = "game_id",
+    relationship = "one-to-one"
+  )
+
+final_invariance_checks <- tibble(
+  quantity = c(
+    "Home rating",
+    "Away rating",
+    "Home advantage",
+    "Expected margin",
+    "Win probability"
+  ),
+
+  maximum_error = c(
+    max(abs(
+      final_development_comparison$quality_home -
+        final_development_comparison$home_rating_pre
+    )),
+
+    max(abs(
+      final_development_comparison$quality_away -
+        final_development_comparison$away_rating_pre
+    )),
+
+    max(abs(
+      final_development_comparison$adaptive_home_advantage -
+        final_development_comparison$home_advantage_pre
+    )),
+
+    max(abs(
+      final_development_comparison$quality_expected_margin -
+        final_development_comparison$predicted_margin
+    )),
+
+    max(abs(
+      final_development_comparison$quality_win_probability -
+        final_development_comparison$predicted_home_probability
+    ))
+  )
+) |>
+  mutate(passed = maximum_error < 1e-9)
+
+knitr::kable(
+  final_invariance_checks,
+  digits = 12
+)
+
+stopifnot(
+  nrow(final_development_comparison) == 21785,
+  all(final_invariance_checks$passed)
+)
+```
+
+## 11.3.4 Final Rating Population
+
+```{r}
+final_test_ratings <- final_full_ratings |>
+  filter(
+    season %in% final_test_seasons,
+    season_type == 2,
+    neutral_site == 0
+  )
+
+final_rating_population_summary <-
+  final_test_ratings |>
+  group_by(season) |>
+  summarise(
+    games = n(),
+    mean_home_advantage =
+      mean(adaptive_home_advantage),
+    mean_expected_margin =
+      mean(quality_expected_margin),
+    mean_win_probability =
+      mean(quality_win_probability),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  final_rating_population_summary,
+  digits = 6
+)
+
+stopifnot(
+  !anyDuplicated(final_test_ratings$game_id),
+
+  all(is.finite(
+    final_test_ratings$quality_expected_margin
+  )),
+
+  all(
+    final_test_ratings$quality_win_probability >= 0 &
+    final_test_ratings$quality_win_probability <= 1
+  ),
+
+  nrow(final_test_ratings) == 3679
+)
+```
+
+## 11.3.5 Persistence
+
+```{r}
+saveRDS(
+  final_full_ratings,
+  file.path(
+    final_paths$output,
+    "models",
+    "frozen_H4_rating_history.rds"
+  )
+)
+
+saveRDS(
+  list(
+    test_ratings = final_test_ratings,
+    population_summary = final_rating_population_summary,
+    invariance_checks = final_invariance_checks
+  ),
+  file.path(
+    final_paths$output,
+    "checkpoints",
+    "11_chronological_ratings.rds"
+  )
+)
+
+rm(
+  final_development_comparison,
+  final_full_prepared,
+  final_H4_full,
+  final_H4_development,
+  final_development_prepared
+)
+
+gc()
+```
+
+# 11.4 Matched Test Population
+
+## 11.4.1 Recover Feature Definitions
+
+```{r}
+final_feature_groups <- final_read(
+  "scheduling",
+  "models/scheduling_feature_groups.rds"
+)
+
+final_scheduling_functions <- final_read(
+  "scheduling",
+  "functions/scheduling_functions.rds"
+)
+
+final_rest_category <-
+  final_scheduling_functions$schedule_rest_category
+
+final_required_features <- unique(
+  unlist(final_design$specifications)
+)
+
+final_required_features
+```
+
+## 11.4.2 Construct Test Features
+
+```{r}
+final_test_data <- final_team_games |>
+  filter(
+    is_home == 1,
+    season %in% final_test_seasons,
+    season_type == 2,
+    neutral_site == 0
+  ) |>
+  mutate(
+    home_rest_category =
+      final_rest_category(rest_days),
+
+    away_rest_category =
+      final_rest_category(opp_rest_days),
+
+    travel_distance_1000mi =
+      travel_distance_miles / 1000,
+
+    opp_travel_distance_1000mi =
+      opp_travel_distance_miles / 1000,
+
+    opp_distance_from_home_1000mi =
+      opp_distance_from_home_miles / 1000,
+
+    travel_fatigue_hl2_1000mi =
+      travel_fatigue_hl2 / 1000,
+
+    opp_travel_fatigue_hl2_1000mi =
+      opp_travel_fatigue_hl2 / 1000,
+
+    expected_player_minutes_7d_10 =
+      team_expected_player_minutes_7d / 10,
+
+    opp_expected_player_minutes_7d_10 =
+      opp_team_expected_player_minutes_7d / 10
+  ) |>
+  inner_join(
+    final_test_ratings |>
+      select(
+        game_id,
+        quality_home,
+        quality_away,
+        quality_difference,
+        adaptive_home_advantage,
+        quality_expected_margin,
+        quality_win_probability
+      ),
+    by = "game_id",
+    relationship = "one-to-one"
+  ) |>
+  arrange(game_date, game_id)
+
+stopifnot(
+  nrow(final_test_data) == 3679,
+
+  all(
+    final_required_features %in%
+      names(final_test_data)
+  )
+)
+```
+
+## 11.4.3 Match Training Factor Levels
+
+```{r}
+for (variable in names(final_design$factor_levels)) {
+
+  if (variable %in% final_required_features) {
+
+    original_values <- final_test_data[[variable]]
+
+    final_test_data[[variable]] <- factor(
+      original_values,
+      levels = final_design$factor_levels[[variable]]
+    )
+
+    stopifnot(
+      !any(
+        !is.na(original_values) &
+          is.na(final_test_data[[variable]])
+      )
+    )
+  }
+}
+
+final_test_population <- final_test_data |>
+  select(
+    game_id,
+    game_date,
+    season,
+    point_margin,
+    win,
+    quality_expected_margin,
+    quality_win_probability,
+    all_of(final_required_features)
+  ) |>
+  drop_na() |>
+  filter(
+    if_all(
+      where(is.numeric),
+      is.finite
+    )
+  )
+
+final_test_coverage <- final_test_data |>
+  count(season, name = "eligible_games") |>
+  left_join(
+    final_test_population |>
+      count(season, name = "matched_games"),
+    by = "season"
+  ) |>
+  mutate(
+    excluded_games =
+      eligible_games - matched_games,
+
+    coverage =
+      matched_games / eligible_games
+  )
+
+knitr::kable(
+  final_test_coverage,
+  digits = 6
+)
+```
+
+## 11.4.4 Frozen Design Matrices
+
+```{r}
+final_test_matrices <- imap(
+  final_design$specifications,
+  function(features, spec_id) {
+
+    matrix_data <- model.matrix(
+      reformulate(features),
+      data = final_test_population,
+      contrasts.arg =
+        final_design$contrasts[[spec_id]]
+    )[, -1, drop = FALSE]
+
+    stopifnot(
+      setequal(
+        colnames(matrix_data),
+        final_design$columns[[spec_id]]
+      )
+    )
+
+    matrix_data[
+      ,
+      final_design$columns[[spec_id]],
+      drop = FALSE
+    ]
+  }
+)
+
+final_y_test <- final_test_population$point_margin
+
+final_matrix_summary <- imap_dfr(
+  final_test_matrices,
+  function(matrix_data, spec_id) {
+
+    tibble(
+      specification = spec_id,
+      test_games = nrow(matrix_data),
+      design_columns = ncol(matrix_data),
+      expected_columns =
+        length(final_design$columns[[spec_id]]),
+
+      identical_columns = identical(
+        colnames(matrix_data),
+        final_design$columns[[spec_id]]
+      )
+    )
+  }
+)
+
+knitr::kable(final_matrix_summary)
+```
+
+## 11.4.5 Population Validation
+
+```{r}
+final_population_checks <- tibble(
+  check = c(
+    "Unique test games",
+    "Reserved test seasons only",
+    "No training game overlap",
+    "No validation game overlap",
+    "Complete test population",
+    "Identical design columns",
+    "Identical evaluation populations",
+    "Finite predictor matrices"
+  ),
+
+  passed = c(
+    !anyDuplicated(
+      final_test_population$game_id
+    ),
+
+    all(
+      final_test_population$season %in%
+        final_test_seasons
+    ),
+
+    !any(
+      final_test_population$game_id %in%
+        final_design$training_ids
+    ),
+
+    !any(
+      final_test_population$game_id %in%
+        final_design$validation_ids
+    ),
+
+    all(complete.cases(
+      final_test_population
+    )),
+
+    all(
+      final_matrix_summary$identical_columns
+    ),
+
+    all(
+      final_matrix_summary$test_games ==
+        nrow(final_test_population)
+    ),
+
+    all(map_lgl(
+      final_test_matrices,
+      ~ all(is.finite(.x))
+    ))
+  )
+)
+
+knitr::kable(final_population_checks)
+
+stopifnot(
+  all(final_population_checks$passed)
+)
+```
+
+## 11.4.6 Persistence
+
+```{r}
+saveRDS(
+  list(
+    population = final_test_population,
+    matrices = final_test_matrices,
+    coverage = final_test_coverage,
+    matrix_summary = final_matrix_summary,
+    validation = final_population_checks
+  ),
+  file.path(
+    final_paths$output,
+    "checkpoints",
+    "11_test_population.rds"
+  )
+)
+
+rm(
+  final_team_games,
+  final_test_data,
+  final_rating_games,
+  final_development_games
+)
+
+gc()
+```
+
+# 11.5 Frozen Model Evaluation
+
+## 11.5.1 Feature Transformation Function
+
+```{r}
+final_construct_features <- function(data) {
+
+  data |>
+    mutate(
+      home_rest_category =
+        final_rest_category(rest_days),
+
+      away_rest_category =
+        final_rest_category(opp_rest_days),
+
+      travel_distance_1000mi =
+        travel_distance_miles / 1000,
+
+      opp_travel_distance_1000mi =
+        opp_travel_distance_miles / 1000,
+
+      opp_distance_from_home_1000mi =
+        opp_distance_from_home_miles / 1000,
+
+      travel_fatigue_hl2_1000mi =
+        travel_fatigue_hl2 / 1000,
+
+      opp_travel_fatigue_hl2_1000mi =
+        opp_travel_fatigue_hl2 / 1000,
+
+      expected_player_minutes_7d_10 =
+        team_expected_player_minutes_7d / 10,
+
+      opp_expected_player_minutes_7d_10 =
+        opp_team_expected_player_minutes_7d / 10
+    )
+}
+```
+
+## 11.5.2 Validation Feature Recovery
+
+```{r}
+final_original_population <- final_read(
+  "scheduling",
+  "checkpoints/07_analysis_population.rds"
+)
+
+final_original_validation <-
+  final_original_population$analysis_data |>
+  filter(
+    game_id %in% final_design$validation_ids
+  ) |>
+  arrange(game_date, game_id)
+
+rm(final_original_population)
+gc()
+
+final_recovered_validation <- final_read(
+  "data",
+  "nba_team_games.rds"
+) |>
+  filter(
+    is_home == 1,
+    game_id %in% final_design$validation_ids
+  ) |>
+  final_construct_features() |>
+  inner_join(
+    final_full_ratings |>
+      select(
+        game_id,
+        quality_difference,
+        adaptive_home_advantage
+      ),
+    by = "game_id",
+    relationship = "one-to-one"
+  ) |>
+  arrange(game_date, game_id)
+
+stopifnot(
+  identical(
+    final_recovered_validation$game_id,
+    final_original_validation$game_id
+  ),
+
+  nrow(final_recovered_validation) == 2214
+)
+
+final_feature_recovery <- map_dfr(
+  final_required_features,
+  function(feature_id) {
+
+    original <-
+      final_original_validation[[feature_id]]
+
+    recovered <-
+      final_recovered_validation[[feature_id]]
+
+    numeric_feature <- is.numeric(original)
+
+    maximum_error <- if (numeric_feature) {
+      max(abs(original - recovered))
+    } else {
+      NA_real_
+    }
+
+    feature_passed <- if (numeric_feature) {
+      is.finite(maximum_error) &&
+        maximum_error < 1e-9
+    } else {
+      identical(
+        as.character(original),
+        as.character(recovered)
+      )
+    }
+
+    tibble(
+      feature = feature_id,
+      maximum_error = maximum_error,
+      passed = feature_passed
+    )
+  }
+)
+
+knitr::kable(
+  final_feature_recovery,
+  digits = 12
+)
+
+stopifnot(all(final_feature_recovery$passed))
+
+rm(
+  final_original_validation,
+  final_recovered_validation
+)
+
+gc()
+```
+
+## 11.5.3 Frozen Predictions
+
+```{r}
+final_elastic_predictions <- imap(
+  final_test_matrices,
+  function(x, spec_id) {
+
+    lambda_value <-
+      final_model_bundle$elastic_parameters |>
+      filter(specification == spec_id) |>
+      pull(lambda)
+
+    as.numeric(predict(
+      final_model_bundle$elastic[[spec_id]],
+      newx = x,
+      s = lambda_value
+    ))
+  }
+)
+
+final_forest_predictions <- imap(
+  final_test_matrices,
+  function(x, spec_id) {
+
+    predict(
+      final_model_bundle$forest[[spec_id]],
+      data = x,
+      num.threads = 2
+    )$predictions
+  }
+)
+
+final_boost_predictions <- imap(
+  final_test_matrices,
+  function(x, spec_id) {
+
+    fit <- xgb.load(
+      file.path(
+        final_paths$predictive,
+        "models",
+        final_model_bundle$boost_files[[spec_id]]
+      )
+    )
+
+    predict(
+      fit,
+      xgb.DMatrix(x, nthread = 2)
+    )
+  }
+)
+
+final_prediction_sets <- list(
+  "Elastic Net" = final_elastic_predictions,
+  "Random Forest" = final_forest_predictions,
+  "XGBoost" = final_boost_predictions,
+
+  "H4" = list(
+    Benchmark =
+      final_test_population$quality_expected_margin
+  )
+)
+
+final_metrics <- final_predictive_functions$metrics
+```
+
+## 11.5.4 Test Performance
+
+```{r}
+final_game_results <- imap_dfr(
+  final_prediction_sets,
+  function(prediction_set, algorithm_id) {
+
+    imap_dfr(
+      prediction_set,
+      function(predicted_values, spec_id) {
+
+        tibble(
+          game_id = final_test_population$game_id,
+          game_date = final_test_population$game_date,
+          season = final_test_population$season,
+          algorithm = algorithm_id,
+          specification = spec_id,
+          actual = final_y_test,
+          predicted = predicted_values,
+          error = predicted - actual,
+          squared_error = error^2,
+          absolute_error = abs(error)
+        )
+      }
+    )
+  }
+)
+
+final_test_performance <- final_game_results |>
+  group_by(algorithm, specification) |>
+  group_modify(
+    ~ final_metrics(
+      .x$actual,
+      .x$predicted
+    )
+  ) |>
+  ungroup() |>
+  arrange(RMSE)
+
+knitr::kable(
+  final_test_performance,
+  digits = 6
+)
+```
+
+## 11.5.5 Validation-to-Test Comparison
+
+```{r}
+final_generalization <- final_validation_performance |>
+  select(
+    algorithm,
+    specification,
+    validation_RMSE = RMSE,
+    validation_MAE = MAE,
+    validation_R2 = R_squared
+  ) |>
+  inner_join(
+    final_test_performance |>
+      select(
+        algorithm,
+        specification,
+        test_RMSE = RMSE,
+        test_MAE = MAE,
+        test_R2 = R_squared
+      ),
+    by = c("algorithm", "specification")
+  ) |>
+  mutate(
+    RMSE_change =
+      test_RMSE - validation_RMSE
+  ) |>
+  arrange(test_RMSE)
+
+knitr::kable(
+  final_generalization,
+  digits = 6
+)
+```
+
+## 11.5.6 Final Feature Ablation
+
+```{r}
+final_test_ablation <- final_test_performance |>
+  filter(algorithm != "H4") |>
+  select(algorithm, specification, RMSE) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = RMSE
+  ) |>
+  mutate(
+    scheduling_gain = M0 - M1,
+    workload_gain = M1 - M2,
+    total_gain = M0 - M2,
+    percentage_gain = 100 * total_gain / M0
+  )
+
+knitr::kable(
+  final_test_ablation,
+  digits = 6
+)
+```
+
+## 11.5.7 Seasonal Generalization
+
+```{r}
+final_seasonal_performance <- final_game_results |>
+  group_by(algorithm, specification, season) |>
+  summarise(
+    games = n(),
+    RMSE = sqrt(mean(squared_error)),
+    MAE = mean(absolute_error),
+    Bias = mean(error),
+    .groups = "drop"
+  )
+
+final_seasonal_ablation <- final_seasonal_performance |>
+  filter(algorithm != "H4") |>
+  select(algorithm, season, specification, RMSE) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = RMSE
+  ) |>
+  mutate(
+    scheduling_gain = M0 - M1,
+    workload_gain = M1 - M2,
+    total_gain = M0 - M2
+  )
+
+knitr::kable(
+  final_seasonal_ablation,
+  digits = 6
+)
+```
+
+## 11.5.8 Performance Visualization
+
+```{r}
+final_generalization |>
+  select(
+    algorithm,
+    specification,
+    validation_RMSE,
+    test_RMSE
+  ) |>
+  pivot_longer(
+    cols = ends_with("_RMSE"),
+    names_to = "partition",
+    values_to = "RMSE"
+  ) |>
+  mutate(
+    partition = recode(
+      partition,
+      validation_RMSE = "Validation",
+      test_RMSE = "Final test"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = specification,
+      y = RMSE,
+      color = partition,
+      group = partition
+    )
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  facet_wrap(~ algorithm) +
+  scale_color_manual(
+    values = c(
+      "Validation" = "#5A5C5B",
+      "Final test" = "#006B54"
+    )
+  ) +
+  labs(
+    title = "Temporal Generalization of Frozen Models",
+    x = "Feature specification",
+    y = "RMSE",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+## 11.5.9 Persistence
+
+```{r}
+stopifnot(
+  nrow(final_game_results) ==
+    10 * nrow(final_test_population),
+
+  !anyDuplicated(
+    final_game_results[
+      c("algorithm", "specification", "game_id")
+    ]
+  ),
+
+  all(is.finite(final_game_results$predicted))
+)
+
+saveRDS(
+  list(
+    feature_recovery = final_feature_recovery,
+    predictions = final_prediction_sets,
+    game_results = final_game_results,
+    performance = final_test_performance,
+    generalization = final_generalization,
+    ablation = final_test_ablation,
+    seasonal_performance = final_seasonal_performance,
+    seasonal_ablation = final_seasonal_ablation
+  ),
+  file.path(
+    final_paths$output,
+    "checkpoints",
+    "11_frozen_predictions.rds"
+  )
+)
+
+gc()
+```
+
+# 11.6 Final Predictive Loss Inference
+
+## 11.6.1 Paired Loss Differentials
+
+```{r}
+final_block_bootstrap <-
+  final_predictive_functions$block_bootstrap
+
+final_paired_losses <- final_game_results |>
+  filter(algorithm != "H4") |>
+  select(
+    game_id,
+    game_date,
+    season,
+    algorithm,
+    specification,
+    squared_error
+  ) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = squared_error
+  ) |>
+  mutate(
+    Scheduling = M0 - M1,
+    Workload = M1 - M2,
+    Combined = M0 - M2
+  ) |>
+  select(
+    game_id,
+    game_date,
+    season,
+    algorithm,
+    Scheduling,
+    Workload,
+    Combined
+  ) |>
+  pivot_longer(
+    cols = c(
+      Scheduling,
+      Workload,
+      Combined
+    ),
+    names_to = "comparison",
+    values_to = "loss_difference"
+  )
+
+final_paired_losses |>
+  group_by(algorithm, comparison) |>
+  summarise(
+    games = n(),
+    MSE_reduction = mean(loss_difference),
+    SD = sd(loss_difference),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 6)
+```
+
+## 11.6.2 Bootstrap Inference
+
+```{r}
+final_loss_groups <- final_paired_losses |>
+  group_by(algorithm, comparison) |>
+  group_split()
+
+final_bootstrap_results <- map_dfr(
+  c(7, 14, 28),
+  function(b) {
+
+    map_dfr(final_loss_groups, function(d) {
+
+      final_block_bootstrap(
+        data = d,
+        block_length = b,
+        repetitions = 4999,
+        seed = 534
+      ) |>
+        mutate(
+          algorithm = first(d$algorithm),
+          comparison = first(d$comparison),
+          .before = 1
+        )
+    })
+  }
+) |>
+  group_by(block_length) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    ),
+    significant = adjusted_p < 0.05
+  ) |>
+  ungroup()
+
+final_primary_inference <- final_bootstrap_results |>
+  filter(block_length == 14)
+
+knitr::kable(
+  final_primary_inference,
+  digits = 6
+)
+```
+
+## 11.6.3 Inference Stability
+
+```{r}
+final_inference_sensitivity <-
+  final_bootstrap_results |>
+  select(
+    algorithm,
+    comparison,
+    block_length,
+    adjusted_p
+  ) |>
+  pivot_wider(
+    names_from = block_length,
+    values_from = adjusted_p,
+    names_prefix = "days_"
+  ) |>
+  mutate(
+    significant_all =
+      days_7 < 0.05 &
+      days_14 < 0.05 &
+      days_28 < 0.05
+  )
+
+knitr::kable(
+  final_inference_sensitivity,
+  digits = 6
+)
+```
+
+## 11.6.4 H4 Benchmark Comparison
+
+```{r}
+final_benchmark_losses <- final_game_results |>
+  filter(
+    algorithm == "H4" |
+      (
+        algorithm == "Elastic Net" &
+        specification == "M2"
+      )
+  ) |>
+  select(
+    game_id,
+    game_date,
+    season,
+    algorithm,
+    squared_error
+  ) |>
+  pivot_wider(
+    names_from = algorithm,
+    values_from = squared_error
+  ) |>
+  mutate(
+    loss_difference = H4 - `Elastic Net`
+  )
+
+final_benchmark_inference <- map_dfr(
+  c(7, 14, 28),
+  function(b) {
+
+    final_block_bootstrap(
+      data = final_benchmark_losses,
+      block_length = b,
+      repetitions = 4999,
+      seed = 534
+    )
+  }
+) |>
+  mutate(
+    comparison = "H4 versus Elastic Net M2",
+    .before = 1
+  )
+
+knitr::kable(
+  final_benchmark_inference,
+  digits = 6
+)
+```
+
+## 11.6.5 Validation-to-Test Inference
+
+```{r}
+final_validation_inference <- final_read(
+  "predictive",
+  "tables/primary_inference.rds"
+) |>
+  mutate(
+    algorithm = gsub("_", " ", algorithm)
+  )
+
+final_inference_comparison <-
+  final_validation_inference |>
+  select(
+    algorithm,
+    comparison,
+    validation_gain = MSE_reduction,
+    validation_p = adjusted_p,
+    validation_significant = significant
+  ) |>
+  inner_join(
+    final_primary_inference |>
+      select(
+        algorithm,
+        comparison,
+        test_gain = MSE_reduction,
+        test_p = adjusted_p,
+        test_significant = significant
+      ),
+    by = c("algorithm", "comparison")
+  ) |>
+  mutate(
+    sign_preserved =
+      sign(validation_gain) == sign(test_gain),
+
+    significance_preserved =
+      validation_significant ==
+      test_significant
+  )
+
+knitr::kable(
+  final_inference_comparison,
+  digits = 6
+)
+```
+
+## 11.6.6 Predictive Inference Visualization
+
+```{r}
+bind_rows(
+  final_validation_inference |>
+    mutate(partition = "Validation"),
+
+  final_primary_inference |>
+    mutate(partition = "Final test")
+) |>
+  ggplot(
+    aes(
+      x = MSE_reduction,
+      y = comparison,
+      color = partition
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = lower,
+      xmax = upper
+    ),
+    orientation = "y",
+    width = 0.15,
+    position = position_dodge(width = 0.5)
+  ) +
+  geom_point(
+    size = 2.5,
+    position = position_dodge(width = 0.5)
+  ) +
+  facet_wrap(
+    ~ algorithm,
+    ncol = 1
+  ) +
+  scale_color_manual(
+    values = c(
+      "Validation" = "#5A5C5B",
+      "Final test" = "#006B54"
+    )
+  ) +
+  labs(
+    title = "Generalization of Predictive Contributions",
+    subtitle = "14-day circular block bootstrap intervals",
+    x = "Mean squared error reduction",
+    y = NULL,
+    color = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+## 11.6.7 Persistence
+
+```{r}
+saveRDS(
+  list(
+    paired_losses = final_paired_losses,
+    bootstrap_results = final_bootstrap_results,
+    primary_inference = final_primary_inference,
+    inference_sensitivity = final_inference_sensitivity,
+    benchmark_inference = final_benchmark_inference,
+    inference_comparison = final_inference_comparison
+  ),
+  file.path(
+    final_paths$output,
+    "checkpoints",
+    "11_predictive_inference.rds"
+  )
+)
+
+gc()
+```
+
+
+# 11.7 Research Synthesis
+
+## 11.7.1 Explanatory Findings
+
+```{r}
+final_explanatory_results <- final_read(
+  "pcs",
+  "tables/contrast_stability.rds"
+)
+
+final_explanatory_results |>
+  select(
+    contrast,
+    reference,
+    minimum,
+    maximum,
+    sign_agreement,
+    significance_agreement
+  ) |>
+  knitr::kable(digits = 5)
+
+final_explanatory_stability <- final_read(
+  "pcs",
+  "tables/stability_overview.rds"
+)
+
+knitr::kable(
+  final_explanatory_stability,
+  digits = 6
+)
+```
+
+## 11.7.2 Predictability Summary
+
+```{r}
+final_predictability_summary <-
+  final_seasonal_ablation |>
+  group_by(algorithm) |>
+  summarise(
+    seasons = n(),
+    positive_scheduling =
+      sum(scheduling_gain > 0),
+    positive_workload =
+      sum(workload_gain > 0),
+    positive_combined =
+      sum(total_gain > 0),
+    .groups = "drop"
+  )
+
+knitr::kable(final_predictability_summary)
+
+final_predictive_evidence <-
+  final_inference_comparison |>
+  group_by(comparison) |>
+  summarise(
+    algorithms = n(),
+    validation_significant =
+      sum(validation_significant),
+    test_significant =
+      sum(test_significant),
+    direction_preserved =
+      sum(sign_preserved),
+    .groups = "drop"
+  )
+
+knitr::kable(final_predictive_evidence)
+```
+
+## 11.7.3 Competitive Fairness
+
+```{r}
+final_fairness_distribution <- final_read(
+  "scheduling",
+  "tables/fairness_distribution.rds"
+)
+
+final_fairness_extremes <- final_read(
+  "scheduling",
+  "tables/fairness_extremes.rds"
+)
+
+final_fairness_game_summary <- final_read(
+  "scheduling",
+  "tables/fairness_game_summary.rds"
+)
+
+knitr::kable(
+  final_fairness_distribution,
+  digits = 5
+)
+
+knitr::kable(
+  final_fairness_game_summary,
+  digits = 5
+)
+```
+
+## 11.7.4 Research Evidence Inventory
+
+```{r}
+final_research_evidence <- tribble(
+  ~question, ~analysis, ~finding,
+
+  "Explanatory contribution",
+  "Nested quality-adjusted regression",
+  "Statistically detectable scheduling association",
+
+  "Recovery",
+  "Robust regression contrasts",
+  "Negative home and away B2B penalties",
+
+  "Circadian disruption",
+  "Conditional contrasts",
+  "Negative home clock advance versus delay",
+
+  "Predictability",
+  "Frozen temporal test predictions",
+  "Scheduling improves all three algorithms",
+
+  "Player workload",
+  "Incremental predictive ablation",
+  "No significant primary test comparisons",
+
+  "Model complexity",
+  "Matched predictive comparison",
+  "Regularized linear model achieves lowest test RMSE",
+
+  "Stability",
+  "Twenty analytical perturbations",
+  "100 percent directional agreement",
+
+  "Statistical stability",
+  "Holm-adjusted contrast inference",
+  "97 percent significance agreement",
+
+  "Feature sensitivity",
+  "Alternative fatigue half-lives",
+  "Reduced B2B precision under one-day half-life",
+
+  "Competitive fairness",
+  "Historical standardized scheduling contrasts",
+  "Modest model-implied expected-win differences"
+)
+
+knitr::kable(final_research_evidence)
+```
+
+## 11.7.5 Limitations
+
+```{r}
+final_limitations <- tribble(
+  ~dimension, ~limitation,
+
+  "Identification",
+  "Observational associations rather than causal effects",
+
+  "Travel",
+  "Inferred venue-to-venue movement",
+
+  "Recovery",
+  "Scheduled rather than physiological recovery",
+
+  "Workload",
+  "Historical expected rotations rather than known lineups",
+
+  "Outcome availability",
+  "Three-hour approximation of game completion",
+
+  "Team quality",
+  "Inference conditional on estimated rating histories",
+
+  "Internal tuning",
+  "Rating parameters estimated on the full training period",
+
+  "Stability",
+  "Conditional rather than full-pipeline perturbations",
+
+  "Generalization",
+  "Complete-case regular-season test population",
+
+  "Fairness",
+  "Model-implied standardized comparisons",
+
+  "Predictive inference",
+  "Conditional on frozen fitted models",
+
+  "Multiplicity",
+  "Pointwise intervals and Holm-adjusted primary tests"
+)
+
+knitr::kable(final_limitations)
+```
+
+# 11.8 Final Persistence and Validation
+
+## 11.8.1 Export Results
+
+```{r}
+final_tables <- list(
+  temporal_design = final_temporal_design,
+  rating_recovery = final_rating_recovery_checks,
+  rating_invariance = final_invariance_checks,
+  rating_population = final_rating_population_summary,
+  test_coverage = final_test_coverage,
+  matrix_summary = final_matrix_summary,
+  feature_recovery = final_feature_recovery,
+  test_performance = final_test_performance,
+  generalization = final_generalization,
+  test_ablation = final_test_ablation,
+  seasonal_performance = final_seasonal_performance,
+  seasonal_ablation = final_seasonal_ablation,
+  bootstrap_inference = final_bootstrap_results,
+  primary_inference = final_primary_inference,
+  inference_sensitivity = final_inference_sensitivity,
+  benchmark_inference = final_benchmark_inference,
+  inference_comparison = final_inference_comparison,
+  explanatory_results = final_explanatory_results,
+  explanatory_stability = final_explanatory_stability,
+  predictability_summary = final_predictability_summary,
+  predictive_evidence = final_predictive_evidence,
+  fairness_distribution = final_fairness_distribution,
+  fairness_extremes = final_fairness_extremes,
+  fairness_game_summary = final_fairness_game_summary,
+  research_evidence = final_research_evidence,
+  limitations = final_limitations
+)
+
+iwalk(final_tables, function(result_data, table_id) {
+
+  saveRDS(
+    result_data,
+    file.path(
+      final_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+  )
+
+  write_csv(
+    result_data,
+    file.path(
+      final_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+  )
+})
+
+saveRDS(
+  final_game_results,
+  file.path(
+    final_paths$output,
+    "models",
+    "final_test_predictions.rds"
+  )
+)
+```
+
+## 11.8.2 Export Validation
+
+```{r}
+final_export_checks <- imap_dfr(
+  final_tables,
+  function(result_data, table_id) {
+
+    rds_path <- file.path(
+      final_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+
+    csv_path <- file.path(
+      final_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+
+    tibble(
+      table = table_id,
+      rds_exists = file.exists(rds_path),
+      csv_exists = file.exists(csv_path),
+      identical = identical(
+        result_data,
+        readRDS(rds_path)
+      )
+    )
+  }
+)
+
+knitr::kable(final_export_checks)
+```
+
+## 11.8.3 Final Validation
+
+```{r}
+final_checkpoint_names <- c(
+  "11_rating_engine_verified.rds",
+  "11_chronological_ratings.rds",
+  "11_test_population.rds",
+  "11_frozen_predictions.rds",
+  "11_predictive_inference.rds"
+)
+
+final_checks <- tibble(
+  check = c(
+    "Previous phase validations passed",
+    "Original H4 ratings recovered",
+    "Historical rating invariance",
+    "Test population validation",
+    "Feature transformations recovered",
+    "Ten evaluated specifications",
+    "Matched prediction population",
+    "Finite predictions",
+    "Nine primary inference comparisons",
+    "Twenty-seven sensitivity comparisons",
+    "Three benchmark comparisons",
+    "No training or validation overlap",
+    "All result tables exported",
+    "All result tables restored identically",
+    "All checkpoints available"
+  ),
+
+  passed = c(
+    all(map_lgl(
+      final_manifests,
+      ~ all(.x$validation$passed)
+    )),
+
+    all(final_rating_recovery_checks$passed),
+
+    all(final_invariance_checks$passed),
+
+    all(final_population_checks$passed),
+
+    all(final_feature_recovery$passed),
+
+    nrow(final_test_performance) == 10,
+
+    nrow(final_game_results) ==
+      10 * nrow(final_test_population) &&
+      !anyDuplicated(
+        final_game_results[
+          c(
+            "algorithm",
+            "specification",
+            "game_id"
+          )
+        ]
+      ),
+
+    all(is.finite(
+      final_game_results$predicted
+    )),
+
+    nrow(final_primary_inference) == 9,
+
+    nrow(final_bootstrap_results) == 27,
+
+    nrow(final_benchmark_inference) == 3,
+
+    !any(
+      final_test_population$game_id %in%
+        c(
+          final_design$training_ids,
+          final_design$validation_ids
+        )
+    ),
+
+    all(final_export_checks$rds_exists) &&
+      all(final_export_checks$csv_exists),
+
+    all(final_export_checks$identical),
+
+    all(file.exists(
+      file.path(
+        final_paths$output,
+        "checkpoints",
+        final_checkpoint_names
+      )
+    ))
+  )
+)
+
+knitr::kable(final_checks)
+
+stopifnot(all(final_checks$passed))
+```
+
+## 11.8.4 Final Research Manifest
+
+```{r}
+final_manifest <- list(
+  phase = "11",
+  completed_at = Sys.time(),
+  sport = "NBA",
+
+  training_seasons = final_training_seasons,
+  validation_seasons = final_validation_seasons,
+  final_test_seasons = final_test_seasons,
+
+  training_games =
+    final_manifests$predictive$training_games,
+
+  validation_games =
+    final_manifests$predictive$validation_games,
+
+  test_games = nrow(final_test_population),
+
+  primary_quality_model = "H4",
+
+  primary_predictive_model =
+    final_manifests$predictive$primary_predictive_model,
+
+  frozen_H4_parameters = final_H4_parameters,
+
+  evaluated_specifications =
+    nrow(final_test_performance),
+
+  primary_block_length = 14,
+  bootstrap_repetitions = 4999,
+  multiplicity_adjustment = "Holm",
+
+  primary_test_results = final_primary_inference,
+
+  supplementary_benchmark =
+    final_benchmark_inference,
+
+  pcs_sign_agreement =
+    final_manifests$pcs$sign_agreement,
+
+  pcs_significance_agreement =
+    final_manifests$pcs$significance_agreement,
+
+  exported_tables = names(final_tables),
+
+  checkpoints = final_checkpoint_names,
+
+  validation = final_checks
+)
+
+saveRDS(
+  final_manifest,
+  file.path(
+    final_paths$output,
+    "final_manifest.rds"
+  )
+)
+
+tibble(
+  metric = c(
+    "Training games",
+    "Validation games",
+    "Final test games",
+    "Evaluated specifications",
+    "Significant primary comparisons",
+    "Stable significant comparisons",
+    "Exported tables",
+    "Validation checks passed"
+  ),
+
+  value = c(
+    final_manifest$training_games,
+    final_manifest$validation_games,
+    final_manifest$test_games,
+    final_manifest$evaluated_specifications,
+    sum(final_primary_inference$significant),
+    sum(final_inference_sensitivity$significant_all),
+    length(final_tables),
+    sum(final_checks$passed)
+  )
+) |>
+  knitr::kable()
+
+gc()
+```

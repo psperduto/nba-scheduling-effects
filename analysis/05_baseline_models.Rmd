@@ -1,0 +1,8367 @@
+---
+title: "05_baseline_models"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 150
+)
+
+knitr::opts_knit$set(
+  root.dir = normalizePath(
+    if (dir.exists("data/processed/nba")) {
+      "."
+    } else {
+      ".."
+    }
+  )
+)
+
+library(tidyverse)
+library(lubridate)
+library(scales)
+
+theme_set(theme_minimal(base_size = 12))
+
+set.seed(534)
+```
+
+# Analytical Initialization
+
+## Load Processed Data
+
+```{r load-baseline-data}
+nba_team_games <- readRDS(
+  "data/processed/nba/nba_team_games.rds"
+)
+
+feature_dictionary <- readRDS(
+  "data/processed/nba/nba_feature_dictionary.rds"
+)
+
+pregame_predictor_features <- readRDS(
+  "data/processed/reference/nba_pregame_predictors.rds"
+)
+
+excluded_predictor_features <- readRDS(
+  "data/processed/reference/nba_excluded_predictors.rds"
+)
+
+eda_statistical_results <- readRDS(
+  "results/nba/eda/eda_statistical_results.rds"
+)
+
+eda_pca_results <- readRDS(
+  "results/nba/eda/eda_pca_results.rds"
+)
+
+eda_clustering_results <- readRDS(
+  "results/nba/eda/eda_clustering_results.rds"
+)
+
+eda_validation <- readRDS(
+  "results/nba/eda/eda_validation.rds"
+)
+```
+
+## Input Validation
+
+```{r baseline-input-validation}
+baseline_input_validation <- tibble(
+  check = c(
+    "Expected team-game observations",
+    "Expected feature dimensions",
+    "Unique team-game identifiers",
+    "Corrected turnover variable",
+    "Exploratory validation passed",
+    "Primary outcome availability",
+    "Pregame predictor availability"
+  ),
+  passed = c(
+    nrow(nba_team_games) == 51492L,
+
+    ncol(nba_team_games) == 576L,
+
+    !anyDuplicated(
+      nba_team_games[c("game_id", "team_id")]
+    ),
+
+    "actual_turnovers" %in%
+      names(nba_team_games),
+
+    all(eda_validation$passed),
+
+    all(
+      c("point_margin", "win") %in%
+        names(nba_team_games)
+    ),
+
+    all(
+      pregame_predictor_features %in%
+        names(nba_team_games)
+    )
+  )
+)
+
+knitr::kable(baseline_input_validation)
+
+stopifnot(
+  all(baseline_input_validation$passed)
+)
+```
+
+## Dataset Inventory
+
+```{r baseline-dataset-inventory}
+baseline_dataset_inventory <- tibble(
+  team_game_observations = nrow(nba_team_games),
+  unique_games = n_distinct(nba_team_games$game_id),
+  features = ncol(nba_team_games),
+  seasons = n_distinct(nba_team_games$season),
+  first_season = min(nba_team_games$season),
+  last_season = max(nba_team_games$season),
+  teams = n_distinct(nba_team_games$team_id),
+  memory_mb = as.numeric(
+    object.size(nba_team_games)
+  ) / 1024^2
+)
+
+knitr::kable(
+  baseline_dataset_inventory,
+  digits = 2
+)
+```
+
+# Modeling Dataset Construction
+
+## Game-Level Structural Validation
+
+```{r baseline-game-structure}
+baseline_game_structure <- nba_team_games |>
+  group_by(game_id) |>
+  summarise(
+    observations = n(),
+    distinct_teams = n_distinct(team_id),
+    home_observations = sum(is_home == 1),
+    away_observations = sum(is_home == 0),
+    margin_sum = sum(point_margin),
+    wins = sum(win),
+    .groups = "drop"
+  )
+
+baseline_game_structure_validation <- tibble(
+  check = c(
+    "Two observations per game",
+    "Two distinct participating teams",
+    "One designated home team",
+    "One designated away team",
+    "Reciprocal point margins",
+    "Exactly one winning team"
+  ),
+  passed = c(
+    all(
+      baseline_game_structure$observations == 2
+    ),
+    all(
+      baseline_game_structure$distinct_teams == 2
+    ),
+    all(
+      baseline_game_structure$home_observations == 1
+    ),
+    all(
+      baseline_game_structure$away_observations == 1
+    ),
+    all(
+      baseline_game_structure$margin_sum == 0
+    ),
+    all(
+      baseline_game_structure$wins == 1
+    )
+  )
+)
+
+knitr::kable(
+  baseline_game_structure_validation
+)
+
+stopifnot(
+  all(baseline_game_structure_validation$passed)
+)
+```
+
+## Sample Eligibility
+
+```{r baseline-sample-eligibility}
+baseline_sample_inventory <- nba_team_games |>
+  filter(is_home == 1) |>
+  mutate(
+    eligibility = case_when(
+      season_type != 2 ~ "Non-regular season",
+      as.character(game_id) == "271219001" ~
+        "Historical replay",
+      is.na(neutral_site) ~
+        "Unknown venue status",
+      neutral_site == TRUE ~
+        "Neutral-site game",
+      TRUE ~ "Eligible"
+    )
+  ) |>
+  dplyr::count(
+    eligibility,
+    name = "games"
+  ) |>
+  mutate(
+    proportion = games / sum(games)
+  ) |>
+  arrange(desc(games))
+
+knitr::kable(
+  baseline_sample_inventory,
+  digits = 4
+)
+```
+
+## Primary Game-Level Sample
+
+```{r baseline-game-sample}
+nba_baseline_games <- nba_team_games |>
+  filter(
+    is_home == 1,
+    season_type == 2,
+    game_location == "Home",
+    neutral_site == FALSE,
+    as.character(game_id) != "271219001"
+  ) |>
+  arrange(
+    game_date_time,
+    game_id
+  )
+
+stopifnot(
+  !anyDuplicated(nba_baseline_games$game_id),
+  all(nba_baseline_games$is_home == 1),
+  all(nba_baseline_games$season_type == 2),
+  all(nba_baseline_games$game_location == "Home"),
+  all(is.finite(nba_baseline_games$point_margin)),
+  all(nba_baseline_games$win %in% c(0, 1)),
+  nrow(nba_baseline_games) ==
+    sum(
+      baseline_sample_inventory$games[
+        baseline_sample_inventory$eligibility ==
+          "Eligible"
+      ]
+    )
+)
+```
+
+## Temporal Partitioning
+
+```{r baseline-temporal-partition}
+train_seasons <- 2006:2020
+validation_seasons <- 2021:2022
+test_seasons <- 2023:2025
+
+nba_baseline_train <- nba_baseline_games |>
+  filter(season %in% train_seasons)
+
+nba_baseline_validation <- nba_baseline_games |>
+  filter(season %in% validation_seasons)
+
+nba_baseline_test <- nba_baseline_games |>
+  filter(season %in% test_seasons)
+
+baseline_partitions <- list(
+  Training = nba_baseline_train,
+  Validation = nba_baseline_validation,
+  Test = nba_baseline_test
+)
+
+baseline_partition_summary <- imap_dfr(
+  baseline_partitions,
+  function(data, partition_name) {
+
+    tibble(
+      partition = partition_name,
+      first_season = min(data$season),
+      last_season = max(data$season),
+      seasons = n_distinct(data$season),
+      games = nrow(data),
+      first_game = min(data$game_date),
+      last_game = max(data$game_date),
+      proportion =
+        nrow(data) / nrow(nba_baseline_games)
+    )
+  }
+)
+
+knitr::kable(
+  baseline_partition_summary,
+  digits = 4
+)
+```
+
+## Partition Validation
+
+```{r baseline-partition-validation}
+baseline_partition_checks <- tibble(
+  check = c(
+    "Training-validation separation",
+    "Training-test separation",
+    "Validation-test separation",
+    "Chronological training-validation order",
+    "Chronological validation-test order",
+    "Complete partition coverage",
+    "Training sample matches EDA"
+  ),
+  passed = c(
+    length(intersect(
+      nba_baseline_train$game_id,
+      nba_baseline_validation$game_id
+    )) == 0,
+
+    length(intersect(
+      nba_baseline_train$game_id,
+      nba_baseline_test$game_id
+    )) == 0,
+
+    length(intersect(
+      nba_baseline_validation$game_id,
+      nba_baseline_test$game_id
+    )) == 0,
+
+    max(nba_baseline_train$game_date_time) <
+      min(nba_baseline_validation$game_date_time),
+
+    max(nba_baseline_validation$game_date_time) <
+      min(nba_baseline_test$game_date_time),
+
+    sum(baseline_partition_summary$games) ==
+      nrow(nba_baseline_games),
+
+    nrow(nba_baseline_train) == 17929L
+  )
+)
+
+knitr::kable(
+  baseline_partition_checks
+)
+
+stopifnot(
+  all(baseline_partition_checks$passed)
+)
+```
+
+## Training Sample Composition
+
+```{r baseline-training-composition}
+baseline_training_composition <- nba_baseline_train |>
+  group_by(season) |>
+  summarise(
+    games = n(),
+    home_teams = n_distinct(team_id),
+    away_teams = n_distinct(opponent_id),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_training_composition
+)
+
+ggplot(
+  baseline_training_composition,
+  aes(x = factor(season), y = games)
+) +
+  geom_col(
+    fill = "#2166AC",
+    width = 0.75
+  ) +
+  labs(
+    title = "Baseline Training Sample Composition",
+    x = "Season",
+    y = "Eligible regular-season games"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+## Predictor Eligibility and Information Leakage Controls
+
+```{r baseline-predictor-inventory}
+baseline_predictor_inventory <- tibble(
+  feature = names(nba_baseline_train)
+) |>
+  mutate(
+    pregame_eligible =
+      feature %in% pregame_predictor_features,
+    explicitly_excluded =
+      feature %in% excluded_predictor_features,
+    feature_type = case_when(
+      str_starts(feature, "opp_prior_") ~
+        "Opponent historical performance",
+      str_starts(feature, "diff_prior_") ~
+        "Relative historical performance",
+      str_starts(feature, "prior_") ~
+        "Own historical performance",
+      str_starts(feature, "opp_") ~
+        "Opponent features",
+      str_starts(feature, "diff_") ~
+        "Relative features",
+      TRUE ~ "Other features"
+    )
+  )
+
+baseline_predictor_inventory_summary <-
+  baseline_predictor_inventory |>
+  group_by(feature_type) |>
+  summarise(
+    total_features = n(),
+    eligible_features = sum(pregame_eligible),
+    excluded_features = sum(explicitly_excluded),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_predictor_inventory_summary
+)
+
+stopifnot(
+  !any(
+    baseline_predictor_inventory$pregame_eligible &
+      baseline_predictor_inventory$explicitly_excluded
+  )
+)
+```
+
+## Historical Team Quality Candidates
+
+```{r baseline-quality-candidates}
+baseline_quality_metrics <- c(
+  "points",
+  "points_allowed",
+  "point_margin",
+  "win",
+  "offensive_rating",
+  "defensive_rating",
+  "net_rating"
+)
+
+baseline_quality_windows <- c(
+  "last5g",
+  "last10g",
+  "season"
+)
+
+baseline_quality_candidates <-
+  pregame_predictor_features[
+    str_detect(
+      pregame_predictor_features,
+      "^(opp_|diff_)?prior_"
+    )
+  ]
+
+baseline_quality_inventory <- tibble(
+  feature = baseline_quality_candidates
+) |>
+  mutate(
+    orientation = case_when(
+      str_starts(feature, "opp_") ~ "Opponent",
+      str_starts(feature, "diff_") ~ "Relative",
+      TRUE ~ "Own"
+    )
+  )
+
+knitr::kable(
+  baseline_quality_inventory,
+  row.names = FALSE
+)
+```
+
+## Scheduling Feature Groups
+
+```{r baseline-scheduling-candidates}
+baseline_schedule_groups <- list(
+  Recovery = c(
+    "rest_days",
+    "hours_between_games",
+    "back_to_back"
+  ),
+
+  Congestion = c(
+    "games_last_3d",
+    "games_last_5d",
+    "games_last_7d",
+    "games_last_14d",
+    "games_last_30d",
+    "three_in_four",
+    "four_in_five",
+    "four_in_six",
+    "five_in_seven"
+  ),
+
+  Travel = c(
+    "travel_distance_miles",
+    "travel_miles_per_recovery_day",
+    "travel_miles_last_7d",
+    "travel_miles_last_14d",
+    "distance_from_home_miles",
+    "consecutive_road_games"
+  ),
+
+  Circadian = c(
+    "clock_advance_hours",
+    "clock_delay_hours",
+    "absolute_timezone_change",
+    "circadian_moderate",
+    "circadian_absolute_moderate",
+    "absolute_home_timezone_difference"
+  ),
+
+  Dynamic_fatigue = c(
+    "game_fatigue_hl1",
+    "game_fatigue_hl2",
+    "game_fatigue_hl3",
+    "travel_fatigue_hl1",
+    "travel_fatigue_hl2",
+    "travel_fatigue_hl3"
+  ),
+
+  Player_workload = c(
+    "team_expected_player_minutes_3d",
+    "team_expected_player_minutes_7d",
+    "team_expected_player_minutes_14d",
+    "team_expected_player_minutes_30d",
+    "team_expected_player_fatigue_hl2",
+    "team_expected_player_recovery_hours",
+    "team_expected_player_b2b"
+  ),
+
+  Rotation = c(
+    "expected_effective_rotation_size",
+    "expected_rotation_hhi",
+    "expected_rotation_players"
+  )
+)
+
+baseline_schedule_inventory <- imap_dfr(
+  baseline_schedule_groups,
+  function(features, group_name) {
+
+    tibble(
+      group = group_name,
+      own_feature = features,
+      opponent_feature = paste0(
+        "opp_", features
+      ),
+      relative_feature = paste0(
+        "diff_", features
+      )
+    )
+  }
+) |>
+  mutate(
+    own_available =
+      own_feature %in% names(nba_baseline_train),
+    opponent_available =
+      opponent_feature %in%
+        names(nba_baseline_train),
+    relative_available =
+      relative_feature %in%
+        names(nba_baseline_train),
+    own_eligible =
+      own_feature %in% pregame_predictor_features,
+    opponent_eligible =
+      opponent_feature %in%
+        pregame_predictor_features,
+    relative_eligible =
+      relative_feature %in%
+        pregame_predictor_features
+  )
+
+knitr::kable(
+  baseline_schedule_inventory
+)
+```
+
+## Scheduling Group Coverage
+
+```{r baseline-scheduling-group-coverage}
+baseline_schedule_group_coverage <-
+  baseline_schedule_inventory |>
+  group_by(group) |>
+  summarise(
+    candidate_features = n(),
+    own_available = sum(own_available),
+    opponent_available = sum(opponent_available),
+    relative_available = sum(relative_available),
+    own_eligible = sum(own_eligible),
+    opponent_eligible = sum(opponent_eligible),
+    relative_eligible = sum(relative_eligible),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_schedule_group_coverage
+)
+
+stopifnot(
+  all(baseline_schedule_inventory$own_available),
+  all(baseline_schedule_inventory$opponent_available),
+  all(baseline_schedule_inventory$own_eligible),
+  all(baseline_schedule_inventory$opponent_eligible)
+)
+```
+
+## Training Predictor Availability
+
+```{r baseline-predictor-availability}
+baseline_candidate_features <- unique(
+  c(
+    baseline_quality_candidates,
+    baseline_schedule_inventory$own_feature,
+    baseline_schedule_inventory$opponent_feature,
+    baseline_schedule_inventory$relative_feature[
+      baseline_schedule_inventory$relative_eligible
+    ]
+  )
+)
+
+baseline_feature_coverage <- map_dfr(
+  baseline_candidate_features,
+  function(feature_name) {
+
+    x <- nba_baseline_train[[feature_name]]
+
+    valid <- if (is.numeric(x)) {
+      is.finite(x)
+    } else {
+      !is.na(x)
+    }
+
+    tibble(
+      feature = feature_name,
+      observations = length(x),
+      available = sum(valid),
+      missing = sum(!valid),
+      coverage = mean(valid),
+      distinct_values = n_distinct(x[valid])
+    )
+  }
+) |>
+  arrange(coverage, feature)
+
+knitr::kable(
+  baseline_feature_coverage |>
+    slice_head(n = 25),
+  digits = 4
+)
+
+baseline_coverage_summary <-
+  baseline_feature_coverage |>
+  summarise(
+    candidate_features = n(),
+    minimum_coverage = min(coverage),
+    median_coverage = median(coverage),
+    maximum_coverage = max(coverage),
+    below_90_percent = sum(coverage < 0.90),
+    below_95_percent = sum(coverage < 0.95),
+    complete_features = sum(coverage == 1),
+    constant_features = sum(distinct_values <= 1)
+  )
+
+knitr::kable(
+  baseline_coverage_summary,
+  digits = 4
+)
+```
+
+## Historical Performance Coverage
+
+```{r baseline-quality-coverage}
+baseline_quality_coverage <-
+  baseline_feature_coverage |>
+  filter(
+    feature %in% baseline_quality_candidates
+  ) |>
+  mutate(
+    orientation = case_when(
+      str_starts(feature, "opp_") ~ "Opponent",
+      str_starts(feature, "diff_") ~ "Relative",
+      TRUE ~ "Own"
+    ),
+    window = case_when(
+      str_detect(feature, "last5g") ~ "Last 5 games",
+      str_detect(feature, "last10g") ~ "Last 10 games",
+      str_detect(feature, "season") ~ "Season",
+      TRUE ~ "Other"
+    )
+  ) |>
+  group_by(orientation, window) |>
+  summarise(
+    features = n(),
+    minimum_coverage = min(coverage),
+    mean_coverage = mean(coverage),
+    maximum_coverage = max(coverage),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_quality_coverage,
+  digits = 4
+)
+```
+
+## Candidate Leakage Validation
+
+```{r baseline-candidate-leakage-validation}
+baseline_leakage_checks <- tibble(
+  check = c(
+    "All candidates in pregame whitelist",
+    "No explicitly excluded predictors",
+    "No current-game box-score variables",
+    "No primary outcome variables",
+    "No duplicate candidate names",
+    "All candidate columns available"
+  ),
+  passed = c(
+    all(
+      baseline_candidate_features %in%
+        pregame_predictor_features
+    ),
+
+    !any(
+      baseline_candidate_features %in%
+        excluded_predictor_features
+    ),
+
+    !any(
+      str_detect(
+        baseline_candidate_features,
+        "^(opp_|diff_)?actual_"
+      )
+    ),
+
+    !any(
+      baseline_candidate_features %in%
+        c(
+          "points",
+          "points_allowed",
+          "point_margin",
+          "win",
+          "offensive_rating",
+          "defensive_rating",
+          "net_rating"
+        )
+    ),
+
+    !anyDuplicated(baseline_candidate_features),
+
+    all(
+      baseline_candidate_features %in%
+        names(nba_baseline_train)
+    )
+  )
+)
+
+knitr::kable(
+  baseline_leakage_checks
+)
+
+stopifnot(
+  all(baseline_leakage_checks$passed)
+)
+```
+
+
+# Baseline Performance Models
+
+## Candidate Predictor Diagnostics
+
+```{r baseline-candidate-diagnostics}
+baseline_constant_features <-
+  baseline_feature_coverage |>
+  filter(distinct_values <= 1)
+
+knitr::kable(
+  baseline_constant_features
+)
+
+baseline_quality_coverage <-
+  baseline_feature_coverage |>
+  filter(
+    feature %in% baseline_quality_candidates
+  ) |>
+  mutate(
+    orientation = case_when(
+      str_starts(feature, "opp_") ~ "Opponent",
+      str_starts(feature, "diff_") ~ "Relative",
+      TRUE ~ "Own"
+    ),
+    window = case_when(
+      str_detect(feature, "last_5g$") ~
+        "Last 5 games",
+      str_detect(feature, "last_10g$") ~
+        "Last 10 games",
+      str_detect(feature, "_season$") ~
+        "Season",
+      TRUE ~ "Other"
+    )
+  ) |>
+  group_by(orientation, window) |>
+  summarise(
+    features = n(),
+    minimum_coverage = min(coverage),
+    mean_coverage = mean(coverage),
+    maximum_coverage = max(coverage),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_quality_coverage,
+  digits = 4
+)
+```
+
+## Historical Quality Specifications
+
+```{r baseline-quality-specifications}
+baseline_quality_specifications <- list(
+  Season_margin = c(
+    "prior_point_margin_season",
+    "opp_prior_point_margin_season"
+  ),
+
+  Recent_5_margin = c(
+    "prior_point_margin_last_5g",
+    "opp_prior_point_margin_last_5g"
+  ),
+
+  Recent_10_margin = c(
+    "prior_point_margin_last_10g",
+    "opp_prior_point_margin_last_10g"
+  ),
+
+  Season_net_rating = c(
+    "prior_net_rating_season",
+    "opp_prior_net_rating_season"
+  ),
+
+  Recent_10_net_rating = c(
+    "prior_net_rating_last_10g",
+    "opp_prior_net_rating_last_10g"
+  ),
+
+  Season_offense_defense = c(
+    "prior_offensive_rating_season",
+    "prior_defensive_rating_season",
+    "opp_prior_offensive_rating_season",
+    "opp_prior_defensive_rating_season"
+  ),
+
+  Season_recent_margin = c(
+    "prior_point_margin_season",
+    "opp_prior_point_margin_season",
+    "prior_point_margin_last_10g",
+    "opp_prior_point_margin_last_10g"
+  ),
+
+  Season_recent_net_rating = c(
+    "prior_net_rating_season",
+    "opp_prior_net_rating_season",
+    "prior_net_rating_last_10g",
+    "opp_prior_net_rating_last_10g"
+  )
+)
+
+baseline_quality_features <- unique(
+  unlist(
+    baseline_quality_specifications,
+    use.names = FALSE
+  )
+)
+
+stopifnot(
+  all(
+    baseline_quality_features %in%
+      pregame_predictor_features
+  ),
+  all(
+    baseline_quality_features %in%
+      names(nba_baseline_train)
+  ),
+  !any(
+    baseline_quality_features %in%
+      baseline_constant_features$feature
+  )
+)
+
+baseline_quality_specification_summary <-
+  imap_dfr(
+    baseline_quality_specifications,
+    function(features, specification) {
+
+      tibble(
+        specification = specification,
+        predictors = length(features),
+        variables = paste(
+          features,
+          collapse = ", "
+        )
+      )
+    }
+  )
+
+knitr::kable(
+  baseline_quality_specification_summary
+)
+```
+
+## Common Historical Quality Sample
+
+```{r baseline-quality-common-sample}
+baseline_quality_required <- unique(
+  c(
+    "point_margin",
+    "season",
+    baseline_quality_features
+  )
+)
+
+nba_quality_train <- nba_baseline_train |>
+  filter(
+    if_all(
+      all_of(baseline_quality_required),
+      ~ is.finite(.x)
+    )
+  ) |>
+  mutate(
+    season_factor = factor(season)
+  )
+
+baseline_quality_sample_summary <- tibble(
+  original_games = nrow(nba_baseline_train),
+  eligible_games = nrow(nba_quality_train),
+  excluded_games =
+    original_games - eligible_games,
+  retained_proportion =
+    eligible_games / original_games,
+  seasons = n_distinct(nba_quality_train$season)
+)
+
+knitr::kable(
+  baseline_quality_sample_summary,
+  digits = 4
+)
+
+baseline_quality_sample_coverage <-
+  nba_baseline_train |>
+  group_by(season) |>
+  summarise(
+    original_games = n(),
+    .groups = "drop"
+  ) |>
+  left_join(
+    nba_quality_train |>
+      dplyr::count(
+        season,
+        name = "eligible_games"
+      ),
+    by = "season"
+  ) |>
+  mutate(
+    eligible_games = replace_na(
+      eligible_games, 0L
+    ),
+    excluded_games =
+      original_games - eligible_games,
+    coverage =
+      eligible_games / original_games
+  )
+
+knitr::kable(
+  baseline_quality_sample_coverage,
+  digits = 4
+)
+
+stopifnot(
+  !anyDuplicated(nba_quality_train$game_id),
+  all(nba_quality_train$season %in% train_seasons),
+  n_distinct(nba_quality_train$season) ==
+    length(train_seasons),
+  all(
+    complete.cases(
+      nba_quality_train |>
+        select(all_of(baseline_quality_required))
+    )
+  )
+)
+```
+
+## Intercept and Season Baselines
+
+```{r baseline-intercept-season-models}
+baseline_intercept_model <- lm(
+  point_margin ~ 1,
+  data = nba_quality_train,
+  na.action = na.fail
+)
+
+baseline_season_model <- lm(
+  point_margin ~ season_factor,
+  data = nba_quality_train,
+  na.action = na.fail
+)
+
+knitr::kable(
+  broom::tidy(
+    baseline_intercept_model,
+    conf.int = TRUE
+  ),
+  digits = 4
+)
+
+knitr::kable(
+  broom::tidy(
+    baseline_season_model,
+    conf.int = TRUE
+  ),
+  digits = 4
+)
+```
+
+## Historical Quality Model Estimation
+
+```{r baseline-quality-model-estimation}
+baseline_quality_models <- map(
+  baseline_quality_specifications,
+  function(features) {
+
+    model_formula <- reformulate(
+      termlabels = c(
+        "season_factor",
+        features
+      ),
+      response = "point_margin"
+    )
+
+    lm(
+      model_formula,
+      data = nba_quality_train,
+      na.action = na.fail
+    )
+  }
+)
+
+baseline_all_quality_models <- c(
+  list(
+    Intercept = baseline_intercept_model,
+    Season = baseline_season_model
+  ),
+  baseline_quality_models
+)
+
+stopifnot(
+  all(
+    map_int(
+      baseline_all_quality_models,
+      nobs
+    ) == nrow(nba_quality_train)
+  ),
+  all(
+    map_lgl(
+      baseline_all_quality_models,
+      function(model) {
+        model$rank == length(coef(model))
+      }
+    )
+  )
+)
+```
+
+## In-Sample Model Evaluation
+
+```{r baseline-quality-model-evaluation}
+baseline_quality_model_evaluation <-
+  imap_dfr(
+    baseline_all_quality_models,
+    function(fitted_model, model_name) {
+
+      model_summary <- summary(fitted_model)
+      errors <- residuals(fitted_model)
+
+      tibble(
+        model = model_name,
+        observations = nobs(fitted_model),
+        coefficients = fitted_model$rank,
+        R_squared = model_summary$r.squared,
+        adjusted_R_squared =
+          model_summary$adj.r.squared,
+        MAE = mean(abs(errors)),
+        RMSE = sqrt(mean(errors^2)),
+        residual_sd = model_summary$sigma,
+        AIC = AIC(fitted_model),
+        BIC = BIC(fitted_model)
+      )
+    }
+  )
+
+knitr::kable(
+  baseline_quality_model_evaluation |>
+    arrange(BIC),
+  digits = 4
+)
+```
+
+## Historical Quality Model Comparison
+
+```{r baseline-quality-model-comparison-plot}
+baseline_quality_model_evaluation |>
+  select(
+    model,
+    R_squared,
+    adjusted_R_squared,
+    MAE,
+    RMSE
+  ) |>
+  pivot_longer(
+    -model,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    model = factor(
+      model,
+      levels = rev(
+        baseline_quality_model_evaluation$model
+      )
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = value,
+      y = model
+    )
+  ) +
+  geom_col(
+    fill = "#2166AC",
+    width = 0.70
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  labs(
+    title = "Historical Team Quality Model Comparison",
+    subtitle = "Identical training observations",
+    x = NULL,
+    y = NULL
+  )
+```
+
+## Historical Quality Coefficients
+
+```{r baseline-quality-coefficients}
+baseline_quality_coefficients <- imap_dfr(
+  baseline_quality_models,
+  function(model, model_name) {
+
+    broom::tidy(
+      model,
+      conf.int = TRUE
+    ) |>
+      mutate(
+        model = model_name
+      ) |>
+      filter(
+        term %in% baseline_quality_features
+      ) |>
+      select(
+        model,
+        term,
+        estimate,
+        std.error,
+        statistic,
+        p.value,
+        conf.low,
+        conf.high
+      )
+  }
+)
+
+knitr::kable(
+  baseline_quality_coefficients,
+  digits = 4
+)
+```
+
+## Season-Specific Home Advantage
+
+```{r baseline-season-home-advantage}
+baseline_home_advantage_by_season <-
+  nba_quality_train |>
+  group_by(season) |>
+  summarise(
+    games = n(),
+    mean_margin = mean(point_margin),
+    sd_margin = sd(point_margin),
+    win_rate = mean(win),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_home_advantage_by_season,
+  digits = 4
+)
+
+ggplot(
+  baseline_home_advantage_by_season,
+  aes(
+    x = season,
+    y = mean_margin
+  )
+) +
+  geom_hline(
+    yintercept = coef(
+      baseline_intercept_model
+    )[[1]],
+    color = "#D6604D",
+    linetype = "dashed"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2.5
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 2)
+  ) +
+  labs(
+    title = "Historical Home-Court Advantage",
+    subtitle = "Unadjusted mean home-team point margin",
+    x = "Season",
+    y = "Mean point margin"
+  )
+```
+
+
+# Scheduling Model Specification
+
+## Selected Historical Quality Controls
+
+```{r selected-baseline-quality}
+selected_quality_specification <-
+  "Season_recent_margin"
+
+selected_quality_features <-
+  baseline_quality_specifications[[
+    selected_quality_specification
+  ]]
+
+alternative_quality_features <-
+  baseline_quality_specifications[[
+    "Season_recent_net_rating"
+  ]]
+
+knitr::kable(
+  tibble(
+    predictor = selected_quality_features
+  )
+)
+```
+
+## Selected Scheduling Predictors
+
+```{r selected-scheduling-predictors}
+pair_features <- function(features) {
+  c(features, paste0("opp_", features))
+}
+
+selected_schedule_groups <- list(
+  Recovery = pair_features(
+    "rest_days"
+  ),
+
+  Congestion = pair_features(
+    "games_last_7d"
+  ),
+
+  Travel = c(
+    pair_features("travel_distance_miles"),
+    "opp_distance_from_home_miles"
+  ),
+
+  Circadian = pair_features(
+    c(
+      "clock_advance_hours",
+      "clock_delay_hours"
+    )
+  ),
+
+  Dynamic_fatigue = pair_features(
+    c(
+      "game_fatigue_hl2",
+      "travel_fatigue_hl2"
+    )
+  ),
+
+  Player_workload = pair_features(
+    c(
+      "team_expected_player_minutes_7d",
+      "team_expected_player_fatigue_hl2"
+    )
+  ),
+
+  Rotation = pair_features(
+    "expected_effective_rotation_size"
+  )
+)
+
+selected_schedule_features <- unlist(
+  selected_schedule_groups,
+  use.names = FALSE
+)
+
+selected_schedule_inventory <- imap_dfr(
+  selected_schedule_groups,
+  function(features, group_name) {
+
+    tibble(
+      group = group_name,
+      feature = features
+    )
+  }
+)
+
+knitr::kable(
+  selected_schedule_inventory
+)
+
+stopifnot(
+  all(
+    selected_schedule_features %in%
+      pregame_predictor_features
+  ),
+  all(
+    selected_schedule_features %in%
+      names(nba_baseline_train)
+  ),
+  !anyDuplicated(selected_schedule_features),
+  !any(
+    selected_schedule_features %in%
+      baseline_constant_features$feature
+  )
+)
+```
+
+## Common Scheduling Modeling Sample
+
+```{r baseline-schedule-common-sample}
+baseline_schedule_required <- unique(
+  c(
+    "point_margin",
+    "season",
+    selected_quality_features,
+    selected_schedule_features
+  )
+)
+
+nba_schedule_train <- nba_baseline_train |>
+  filter(
+    if_all(
+      all_of(baseline_schedule_required),
+      ~ is.finite(.x)
+    )
+  ) |>
+  mutate(
+    season_factor = factor(season)
+  )
+
+baseline_schedule_sample_summary <- tibble(
+  original_games = nrow(nba_baseline_train),
+  quality_model_games = nrow(nba_quality_train),
+  scheduling_model_games = nrow(nba_schedule_train),
+  total_excluded =
+    original_games - scheduling_model_games,
+  additional_excluded =
+    quality_model_games - scheduling_model_games,
+  retained_proportion =
+    scheduling_model_games / original_games,
+  seasons = n_distinct(nba_schedule_train$season)
+)
+
+knitr::kable(
+  baseline_schedule_sample_summary,
+  digits = 4
+)
+```
+
+## Scheduling Sample Coverage
+
+```{r baseline-schedule-sample-coverage}
+baseline_schedule_sample_coverage <-
+  nba_baseline_train |>
+  dplyr::count(
+    season,
+    name = "original_games"
+  ) |>
+  left_join(
+    nba_schedule_train |>
+      dplyr::count(
+        season,
+        name = "eligible_games"
+      ),
+    by = "season"
+  ) |>
+  mutate(
+    eligible_games = replace_na(
+      eligible_games, 0L
+    ),
+    excluded_games =
+      original_games - eligible_games,
+    coverage =
+      eligible_games / original_games
+  )
+
+knitr::kable(
+  baseline_schedule_sample_coverage,
+  digits = 4
+)
+```
+
+## Nonlinear Recovery Specification
+
+```{r baseline-recovery-specification}
+create_rest_category <- function(rest) {
+
+  factor(
+    case_when(
+      rest == 0 ~ "0 days",
+      rest == 1 ~ "1 day",
+      rest == 2 ~ "2 days",
+      rest >= 3 ~ "3+ days",
+      TRUE ~ NA_character_
+    ),
+    levels = c(
+      "1 day",
+      "0 days",
+      "2 days",
+      "3+ days"
+    )
+  )
+}
+
+nba_schedule_train <- nba_schedule_train |>
+  mutate(
+    home_rest_category =
+      create_rest_category(rest_days),
+
+    away_rest_category =
+      create_rest_category(opp_rest_days),
+
+    travel_distance_1000mi =
+      travel_distance_miles / 1000,
+
+    opp_travel_distance_1000mi =
+      opp_travel_distance_miles / 1000,
+
+    opp_distance_from_home_1000mi =
+      opp_distance_from_home_miles / 1000,
+
+    travel_fatigue_hl2_1000mi =
+      travel_fatigue_hl2 / 1000,
+
+    opp_travel_fatigue_hl2_1000mi =
+      opp_travel_fatigue_hl2 / 1000,
+
+    expected_player_minutes_7d_10 =
+      team_expected_player_minutes_7d / 10,
+
+    opp_expected_player_minutes_7d_10 =
+      opp_team_expected_player_minutes_7d / 10
+  )
+
+stopifnot(
+  !anyNA(nba_schedule_train$home_rest_category),
+  !anyNA(nba_schedule_train$away_rest_category)
+)
+
+baseline_rest_category_summary <-
+  nba_schedule_train |>
+  dplyr::count(
+    home_rest_category,
+    away_rest_category,
+    name = "games"
+  ) |>
+  pivot_wider(
+    names_from = away_rest_category,
+    values_from = games,
+    values_fill = 0
+  )
+
+knitr::kable(
+  baseline_rest_category_summary
+)
+```
+
+## Final Scheduling Regression Terms
+
+```{r baseline-scheduling-regression-terms}
+schedule_regression_groups <- list(
+  Recovery = c(
+    "home_rest_category",
+    "away_rest_category"
+  ),
+
+  Congestion =
+    selected_schedule_groups$Congestion,
+
+  Travel = c(
+    "travel_distance_1000mi",
+    "opp_travel_distance_1000mi",
+    "opp_distance_from_home_1000mi"
+  ),
+
+  Circadian =
+    selected_schedule_groups$Circadian,
+
+  Dynamic_fatigue = c(
+    "game_fatigue_hl2",
+    "opp_game_fatigue_hl2",
+    "travel_fatigue_hl2_1000mi",
+    "opp_travel_fatigue_hl2_1000mi"
+  ),
+
+  Player_workload = c(
+    "expected_player_minutes_7d_10",
+    "opp_expected_player_minutes_7d_10",
+    "team_expected_player_fatigue_hl2",
+    "opp_team_expected_player_fatigue_hl2"
+  ),
+
+  Rotation =
+    selected_schedule_groups$Rotation
+)
+
+schedule_regression_terms <- unlist(
+  schedule_regression_groups,
+  use.names = FALSE
+)
+
+schedule_regression_inventory <- imap_dfr(
+  schedule_regression_groups,
+  function(features, group_name) {
+
+    tibble(
+      group = group_name,
+      regression_term = features
+    )
+  }
+)
+
+knitr::kable(
+  schedule_regression_inventory
+)
+```
+
+## Scheduling Sample Validation
+
+```{r baseline-schedule-sample-validation}
+baseline_schedule_sample_checks <- tibble(
+  check = c(
+    "Unique game observations",
+    "Training seasons only",
+    "All training seasons retained",
+    "Finite primary outcome",
+    "All regression terms available",
+    "Complete regression predictors",
+    "No validation or test observations",
+    "No duplicated regression terms"
+  ),
+  passed = c(
+    !anyDuplicated(nba_schedule_train$game_id),
+
+    all(
+      nba_schedule_train$season %in%
+        train_seasons
+    ),
+
+    n_distinct(nba_schedule_train$season) ==
+      length(train_seasons),
+
+    all(is.finite(
+      nba_schedule_train$point_margin
+    )),
+
+    all(
+      schedule_regression_terms %in%
+        names(nba_schedule_train)
+    ),
+
+    all(
+      complete.cases(
+        nba_schedule_train |>
+          select(
+            all_of(
+              c(
+                selected_quality_features,
+                schedule_regression_terms
+              )
+            )
+          )
+      )
+    ),
+
+    !any(
+      nba_schedule_train$game_id %in%
+        c(
+          nba_baseline_validation$game_id,
+          nba_baseline_test$game_id
+        )
+    ),
+
+    !anyDuplicated(schedule_regression_terms)
+  )
+)
+
+knitr::kable(
+  baseline_schedule_sample_checks
+)
+
+stopifnot(
+  all(baseline_schedule_sample_checks$passed)
+)
+```
+
+
+# Nested Scheduling Regression Models
+
+## Nested Model Specifications
+
+```{r nested-scheduling-specifications}
+basic_schedule_terms <- unlist(
+  schedule_regression_groups[
+    c("Recovery", "Congestion")
+  ],
+  use.names = FALSE
+)
+
+comprehensive_schedule_terms <- unlist(
+  schedule_regression_groups[
+    c(
+      "Recovery",
+      "Congestion",
+      "Travel",
+      "Circadian",
+      "Dynamic_fatigue"
+    )
+  ],
+  use.names = FALSE
+)
+
+player_workload_terms <- unlist(
+  schedule_regression_groups[
+    c("Player_workload", "Rotation")
+  ],
+  use.names = FALSE
+)
+
+baseline_nested_specifications <- list(
+  M0 = character(0),
+
+  M1 = "season_factor",
+
+  M2 = selected_quality_features,
+
+  M3 = c(
+    "season_factor",
+    selected_quality_features
+  ),
+
+  M4 = c(
+    "season_factor",
+    selected_quality_features,
+    basic_schedule_terms
+  ),
+
+  M5 = c(
+    "season_factor",
+    selected_quality_features,
+    comprehensive_schedule_terms
+  ),
+
+  M6 = c(
+    "season_factor",
+    selected_quality_features,
+    comprehensive_schedule_terms,
+    player_workload_terms
+  )
+)
+
+baseline_model_formulas <- map(
+  baseline_nested_specifications,
+  function(terms) {
+
+    if (length(terms) == 0) {
+      return(point_margin ~ 1)
+    }
+
+    reformulate(
+      termlabels = terms,
+      response = "point_margin"
+    )
+  }
+)
+
+baseline_nested_specification_summary <-
+  imap_dfr(
+    baseline_nested_specifications,
+    function(terms, model_name) {
+
+      tibble(
+        model = model_name,
+        formula_terms = length(terms),
+        includes_season =
+          "season_factor" %in% terms,
+        quality_terms = sum(
+          terms %in% selected_quality_features
+        ),
+        scheduling_terms = sum(
+          terms %in% comprehensive_schedule_terms
+        ),
+        workload_terms = sum(
+          terms %in% player_workload_terms
+        )
+      )
+    }
+  )
+
+knitr::kable(
+  baseline_nested_specification_summary
+)
+```
+
+## Design Matrix Validation
+
+```{r nested-design-matrix-validation}
+baseline_design_diagnostics <- imap_dfr(
+  baseline_model_formulas,
+  function(model_formula, model_name) {
+
+    x <- model.matrix(
+      model_formula,
+      data = nba_schedule_train
+    )
+
+    tibble(
+      model = model_name,
+      observations = nrow(x),
+      columns = ncol(x),
+      matrix_rank = qr(x)$rank,
+      rank_deficiency =
+        ncol(x) - qr(x)$rank,
+      finite_values = all(is.finite(x))
+    )
+  }
+)
+
+knitr::kable(
+  baseline_design_diagnostics
+)
+
+stopifnot(
+  all(
+    baseline_design_diagnostics$observations ==
+      nrow(nba_schedule_train)
+  ),
+  all(
+    baseline_design_diagnostics$rank_deficiency == 0
+  ),
+  all(
+    baseline_design_diagnostics$finite_values
+  )
+)
+```
+
+## Nested Regression Estimation
+
+```{r nested-scheduling-model-estimation}
+baseline_nested_models <- map(
+  baseline_model_formulas,
+  function(model_formula) {
+
+    lm(
+      model_formula,
+      data = nba_schedule_train,
+      na.action = na.fail
+    )
+  }
+)
+
+stopifnot(
+  all(
+    map_int(
+      baseline_nested_models,
+      nobs
+    ) == nrow(nba_schedule_train)
+  ),
+  all(
+    map_lgl(
+      baseline_nested_models,
+      function(fitted_model) {
+        fitted_model$rank ==
+          length(coef(fitted_model))
+      }
+    )
+  )
+)
+```
+
+## Nested Model Evaluation
+
+```{r nested-scheduling-model-evaluation}
+baseline_nested_evaluation <- imap_dfr(
+  baseline_nested_models,
+  function(fitted_model, model_name) {
+
+    model_summary <- summary(fitted_model)
+    errors <- residuals(fitted_model)
+
+    tibble(
+      model = model_name,
+      observations = nobs(fitted_model),
+      coefficients = fitted_model$rank,
+      R_squared = model_summary$r.squared,
+      adjusted_R_squared =
+        model_summary$adj.r.squared,
+      MAE = mean(abs(errors)),
+      RMSE = sqrt(mean(errors^2)),
+      residual_sd = model_summary$sigma,
+      RSS = sum(errors^2),
+      AIC = AIC(fitted_model),
+      BIC = BIC(fitted_model)
+    )
+  }
+)
+
+knitr::kable(
+  baseline_nested_evaluation,
+  digits = 5
+)
+```
+
+## Incremental Explanatory Performance
+
+```{r nested-incremental-performance}
+baseline_model_comparisons <- tribble(
+  ~comparison, ~reduced, ~full,
+  "Season effects", "M0", "M1",
+  "Historical quality", "M0", "M2",
+  "Season effects given quality", "M2", "M3",
+  "Recovery and congestion", "M3", "M4",
+  "Additional scheduling exposure", "M4", "M5",
+  "Comprehensive scheduling", "M3", "M5",
+  "Player workload and rotation", "M5", "M6",
+  "All scheduling and workload", "M3", "M6"
+)
+
+baseline_incremental_performance <- pmap_dfr(
+  baseline_model_comparisons,
+  function(comparison, reduced, full) {
+
+    reduced_model <-
+      baseline_nested_models[[reduced]]
+
+    full_model <-
+      baseline_nested_models[[full]]
+
+    reduced_summary <- summary(reduced_model)
+    full_summary <- summary(full_model)
+
+    reduced_rss <- deviance(reduced_model)
+    full_rss <- deviance(full_model)
+
+    reduced_rmse <- sqrt(
+      mean(residuals(reduced_model)^2)
+    )
+
+    full_rmse <- sqrt(
+      mean(residuals(full_model)^2)
+    )
+
+    tibble(
+      comparison = comparison,
+      reduced = reduced,
+      full = full,
+      additional_coefficients =
+        full_model$rank - reduced_model$rank,
+      delta_R_squared =
+        full_summary$r.squared -
+        reduced_summary$r.squared,
+      partial_R_squared =
+        (reduced_rss - full_rss) /
+        reduced_rss,
+      RMSE_reduction =
+        reduced_rmse - full_rmse,
+      relative_RMSE_reduction =
+        (reduced_rmse - full_rmse) /
+        reduced_rmse,
+      delta_AIC =
+        AIC(full_model) - AIC(reduced_model),
+      delta_BIC =
+        BIC(full_model) - BIC(reduced_model)
+    )
+  }
+)
+
+knitr::kable(
+  baseline_incremental_performance,
+  digits = 6
+)
+```
+
+## Nested Model Performance Profiles
+
+```{r nested-model-performance-plots}
+baseline_nested_evaluation |>
+  select(
+    model,
+    R_squared,
+    adjusted_R_squared,
+    MAE,
+    RMSE
+  ) |>
+  pivot_longer(
+    -model,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  ggplot(
+    aes(
+      x = model,
+      y = value,
+      group = 1
+    )
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2.8
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  labs(
+    title = "Nested Scheduling Model Performance",
+    subtitle = "Common training sample of 16,452 games",
+    x = "Model specification",
+    y = NULL
+  )
+```
+
+## Incremental Scheduling Explanatory Power
+
+```{r incremental-scheduling-explanatory-power}
+baseline_incremental_performance |>
+  filter(
+    reduced %in% c("M3", "M4", "M5")
+  ) |>
+  mutate(
+    comparison = forcats::fct_reorder(
+      comparison,
+      partial_R_squared
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = partial_R_squared,
+      y = comparison
+    )
+  ) +
+  geom_col(
+    fill = "#2166AC",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(
+      label = scales::percent(
+        partial_R_squared,
+        accuracy = 0.01
+      )
+    ),
+    hjust = -0.15,
+    size = 3.7
+  ) +
+  scale_x_continuous(
+    labels = scales::percent,
+    expand = expansion(
+      mult = c(0, 0.25)
+    )
+  ) +
+  labs(
+    title = "Incremental Scheduling Explanatory Power",
+    subtitle = "Proportion of reduced-model residual variation explained",
+    x = "Partial R-squared",
+    y = NULL
+  )
+```
+
+## Regression Conditioning
+
+```{r nested-regression-conditioning}
+baseline_conditioning_summary <- map_dfr(
+  c("M3", "M4", "M5", "M6"),
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    x <- model.matrix(fitted_model)
+
+    x <- x[
+      ,
+      colnames(x) != "(Intercept)",
+      drop = FALSE
+    ]
+
+    x_scaled <- scale(x)
+
+    singular_values <- svd(
+      x_scaled,
+      nu = 0,
+      nv = 0
+    )$d
+
+    tibble(
+      model = model_name,
+      predictors = ncol(x_scaled),
+      largest_singular_value =
+        max(singular_values),
+      smallest_singular_value =
+        min(singular_values),
+      condition_number =
+        max(singular_values) /
+        min(singular_values),
+      maximum_condition_index =
+        max(singular_values) /
+        min(singular_values)
+    )
+  }
+)
+
+knitr::kable(
+  baseline_conditioning_summary,
+  digits = 4
+)
+```
+
+## Variance Inflation Factors
+
+```{r nested-regression-vif}
+calculate_baseline_vif <- function(fitted_model) {
+
+  x <- model.matrix(fitted_model)
+
+  x <- x[
+    ,
+    colnames(x) != "(Intercept)",
+    drop = FALSE
+  ]
+
+  map_dfr(
+    seq_len(ncol(x)),
+    function(j) {
+
+      response <- x[, j]
+
+      predictors <- cbind(
+        Intercept = 1,
+        x[, -j, drop = FALSE]
+      )
+
+      auxiliary_model <- lm.fit(
+        x = predictors,
+        y = response
+      )
+
+      rss <- sum(
+        auxiliary_model$residuals^2
+      )
+
+      tss <- sum(
+        (response - mean(response))^2
+      )
+
+      auxiliary_r_squared <-
+        1 - rss / tss
+
+      tibble(
+        term = colnames(x)[j],
+        auxiliary_R_squared =
+          auxiliary_r_squared,
+        VIF =
+          1 / (1 - auxiliary_r_squared)
+      )
+    }
+  )
+}
+
+baseline_vif_results <- map_dfr(
+  c("M3", "M4", "M5", "M6"),
+  function(model_name) {
+
+    calculate_baseline_vif(
+      baseline_nested_models[[model_name]]
+    ) |>
+      mutate(
+        model = model_name,
+        .before = 1
+      )
+  }
+)
+
+baseline_vif_summary <- baseline_vif_results |>
+  group_by(model) |>
+  summarise(
+    median_VIF = median(VIF),
+    mean_VIF = mean(VIF),
+    maximum_VIF = max(VIF),
+    above_5 = sum(VIF > 5),
+    above_10 = sum(VIF > 10),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_vif_summary,
+  digits = 4
+)
+
+knitr::kable(
+  baseline_vif_results |>
+    filter(model %in% c("M5", "M6")) |>
+    group_by(model) |>
+    slice_max(
+      order_by = VIF,
+      n = 12,
+      with_ties = FALSE
+    ) |>
+    ungroup(),
+  digits = 4
+)
+```
+
+## Scheduling Regression Coefficients
+
+```{r nested-scheduling-coefficients}
+baseline_nested_coefficients <- imap_dfr(
+  baseline_nested_models,
+  function(fitted_model, model_name) {
+
+    broom::tidy(
+      fitted_model,
+      conf.int = TRUE
+    ) |>
+      mutate(
+        model = model_name,
+        .before = 1
+      )
+  }
+)
+
+baseline_scheduling_coefficients <-
+  baseline_nested_coefficients |>
+  filter(
+    model %in% c("M4", "M5", "M6"),
+    term != "(Intercept)",
+    !str_starts(term, "season_factor"),
+    !term %in% selected_quality_features
+  )
+
+knitr::kable(
+  baseline_scheduling_coefficients,
+  digits = 5
+)
+```
+
+# Global Omnibus Significance Testing
+
+## Omnibus Hypothesis Specifications
+
+```{r omnibus-hypothesis-specifications}
+omnibus_hypotheses <- tribble(
+  ~hypothesis, ~reduced, ~full,
+  "Recovery and congestion", "M3", "M4",
+  "Additional scheduling exposure", "M4", "M5",
+  "Comprehensive scheduling", "M3", "M5",
+  "Player workload and rotation", "M5", "M6",
+  "All scheduling and workload", "M3", "M6"
+)
+
+omnibus_hypothesis_inventory <- pmap_dfr(
+  omnibus_hypotheses,
+  function(hypothesis, reduced, full) {
+
+    reduced_fit <- baseline_nested_models[[reduced]]
+    full_fit <- baseline_nested_models[[full]]
+
+    restrictions <- setdiff(
+      names(coef(full_fit)),
+      names(coef(reduced_fit))
+    )
+
+    stopifnot(
+      all(
+        names(coef(reduced_fit)) %in%
+          names(coef(full_fit))
+      ),
+      identical(
+        rownames(model.frame(reduced_fit)),
+        rownames(model.frame(full_fit))
+      ),
+      length(restrictions) ==
+        full_fit$rank - reduced_fit$rank
+    )
+
+    tibble(
+      hypothesis = hypothesis,
+      reduced = reduced,
+      full = full,
+      observations = nobs(full_fit),
+      restrictions = length(restrictions)
+    )
+  }
+)
+
+knitr::kable(
+  omnibus_hypothesis_inventory
+)
+```
+
+## Classical Partial F-Tests
+
+```{r omnibus-classical-f-tests}
+omnibus_classical_results <- pmap_dfr(
+  omnibus_hypotheses,
+  function(hypothesis, reduced, full) {
+
+    reduced_fit <- baseline_nested_models[[reduced]]
+    full_fit <- baseline_nested_models[[full]]
+
+    rss_reduced <- deviance(reduced_fit)
+    rss_full <- deviance(full_fit)
+
+    q <- full_fit$rank - reduced_fit$rank
+    df_residual <- df.residual(full_fit)
+
+    f_statistic <-
+      ((rss_reduced - rss_full) / q) /
+      (rss_full / df_residual)
+
+    p_value <- pf(
+      f_statistic,
+      df1 = q,
+      df2 = df_residual,
+      lower.tail = FALSE
+    )
+
+    reference_test <- anova(
+      reduced_fit,
+      full_fit
+    )
+
+    stopifnot(
+      isTRUE(
+        all.equal(
+          f_statistic,
+          reference_test$F[2]
+        )
+      )
+    )
+
+    tibble(
+      hypothesis = hypothesis,
+      reduced = reduced,
+      full = full,
+      numerator_df = q,
+      denominator_df = df_residual,
+      F_statistic = f_statistic,
+      p_value = p_value,
+      partial_R_squared =
+        (rss_reduced - rss_full) /
+        rss_reduced,
+      reject_at_05 = p_value < 0.05
+    )
+  }
+)
+
+knitr::kable(
+  omnibus_classical_results,
+  digits = 7
+)
+```
+
+## Calendar-Day HAC Covariance Estimator
+
+```{r calendar-hac-covariance-function}
+calendar_hac_vcov <- function(
+    fitted_model,
+    dates,
+    seasons,
+    lag_days = 14L
+) {
+
+  x <- model.matrix(fitted_model)
+  residual_vector <- residuals(fitted_model)
+
+  stopifnot(
+    nrow(x) == length(dates),
+    nrow(x) == length(seasons),
+    length(residual_vector) == nrow(x),
+    !anyNA(dates),
+    !anyNA(seasons),
+    lag_days >= 0
+  )
+
+  score_matrix <- x * residual_vector
+
+  p <- ncol(x)
+  n <- nrow(x)
+
+  meat <- matrix(
+    0,
+    nrow = p,
+    ncol = p
+  )
+
+  for (current_season in unique(seasons)) {
+
+    season_index <- which(
+      seasons == current_season
+    )
+
+    season_dates <- as.Date(
+      dates[season_index]
+    )
+
+    calendar_dates <- seq(
+      min(season_dates),
+      max(season_dates),
+      by = "day"
+    )
+
+    daily_scores <- matrix(
+      0,
+      nrow = length(calendar_dates),
+      ncol = p
+    )
+
+    date_index <- match(
+      season_dates,
+      calendar_dates
+    )
+
+    aggregated_scores <- rowsum(
+      score_matrix[
+        season_index,
+        ,
+        drop = FALSE
+      ],
+      group = date_index,
+      reorder = TRUE
+    )
+
+    daily_scores[
+      as.integer(rownames(aggregated_scores)),
+      ] <- aggregated_scores
+
+    meat <- meat + crossprod(daily_scores)
+
+    effective_lag <- min(
+      lag_days,
+      nrow(daily_scores) - 1L
+    )
+
+    if (effective_lag > 0L) {
+
+      for (h in seq_len(effective_lag)) {
+
+        weight <- 1 - h / (lag_days + 1)
+
+        later_scores <- daily_scores[
+          (h + 1L):nrow(daily_scores),
+          ,
+          drop = FALSE
+        ]
+
+        earlier_scores <- daily_scores[
+          seq_len(nrow(daily_scores) - h),
+          ,
+          drop = FALSE
+        ]
+
+        gamma_h <- crossprod(
+          later_scores,
+          earlier_scores
+        )
+
+        meat <- meat +
+          weight * (gamma_h + t(gamma_h))
+      }
+    }
+  }
+
+  bread <- solve(crossprod(x))
+
+  covariance <- bread %*% meat %*% bread
+
+  covariance <- covariance * n / (n - p)
+
+  covariance <- (
+    covariance + t(covariance)
+  ) / 2
+
+  dimnames(covariance) <- list(
+    colnames(x),
+    colnames(x)
+  )
+
+  covariance
+}
+```
+
+## HAC Covariance Estimation
+
+```{r omnibus-hac-covariance-estimation}
+omnibus_hac_lags <- c(7L, 14L, 28L)
+
+omnibus_full_models <- unique(
+  omnibus_hypotheses$full
+)
+
+omnibus_hac_covariances <- setNames(
+  lapply(
+    omnibus_hac_lags,
+    function(lag_days) {
+
+      setNames(
+        lapply(
+          omnibus_full_models,
+          function(model_name) {
+
+            calendar_hac_vcov(
+              fitted_model =
+                baseline_nested_models[[model_name]],
+              dates =
+                nba_schedule_train$game_date,
+              seasons =
+                nba_schedule_train$season,
+              lag_days = lag_days
+            )
+          }
+        ),
+        omnibus_full_models
+      )
+    }
+  ),
+  as.character(omnibus_hac_lags)
+)
+```
+
+## Dependence-Robust Wald Tests
+
+```{r omnibus-hac-wald-tests}
+omnibus_hac_results <- map_dfr(
+  omnibus_hac_lags,
+  function(lag_days) {
+
+    pmap_dfr(
+      omnibus_hypotheses,
+      function(hypothesis, reduced, full) {
+
+        reduced_fit <- baseline_nested_models[[reduced]]
+        full_fit <- baseline_nested_models[[full]]
+
+        restrictions <- setdiff(
+          names(coef(full_fit)),
+          names(coef(reduced_fit))
+        )
+
+        beta <- coef(full_fit)[restrictions]
+
+        full_covariance <-
+          omnibus_hac_covariances[[as.character(lag_days)]][[full]]
+
+        restricted_covariance <- full_covariance[
+          restrictions,
+          restrictions,
+          drop = FALSE
+        ]
+
+        eigenvalues <- eigen(
+          restricted_covariance,
+          symmetric = TRUE,
+          only.values = TRUE
+        )$values
+
+        stopifnot(
+          all(is.finite(eigenvalues)),
+          min(eigenvalues) > 0
+        )
+
+        wald_statistic <- as.numeric(
+          crossprod(
+            beta,
+            solve(
+              restricted_covariance,
+              beta
+            )
+          )
+        )
+
+        q <- length(restrictions)
+
+        p_value <- pchisq(
+          wald_statistic,
+          df = q,
+          lower.tail = FALSE
+        )
+
+        tibble(
+          hypothesis = hypothesis,
+          reduced = reduced,
+          full = full,
+          lag_days = lag_days,
+          restrictions = q,
+          Wald_statistic = wald_statistic,
+          p_value = p_value,
+          reject_at_05 = p_value < 0.05
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  omnibus_hac_results,
+  digits = 7
+)
+```
+
+## Restricted Wild Season-Cluster Bootstrap
+
+```{r omnibus-wild-bootstrap-function}
+wild_season_bootstrap <- function(
+    reduced_fit,
+    full_fit,
+    seasons,
+    repetitions = 1999L
+) {
+
+  x_reduced <- model.matrix(reduced_fit)
+  x_full <- model.matrix(full_fit)
+
+  n <- nrow(x_full)
+
+  q <- full_fit$rank - reduced_fit$rank
+
+  residual_df <- df.residual(full_fit)
+
+  stopifnot(
+    nrow(x_reduced) == n,
+    length(seasons) == n,
+    q > 0,
+    repetitions > 0
+  )
+
+  restricted_residuals <- residuals(
+    reduced_fit
+  )
+
+  season_factor <- factor(seasons)
+
+  season_design <- model.matrix(
+    ~ season_factor - 1
+  )
+
+  residual_blocks <-
+    season_design * restricted_residuals
+
+  reduced_projection_residuals <- qr.resid(
+    qr(x_reduced),
+    residual_blocks
+  )
+
+  full_projection_residuals <- qr.resid(
+    qr(x_full),
+    residual_blocks
+  )
+
+  reduced_crossproduct <- crossprod(
+    reduced_projection_residuals
+  )
+
+  full_crossproduct <- crossprod(
+    full_projection_residuals
+  )
+
+  number_clusters <- ncol(
+    residual_blocks
+  )
+
+  bootstrap_weights <- matrix(
+    sample(
+      c(-1, 1),
+      size =
+        number_clusters * repetitions,
+      replace = TRUE
+    ),
+    nrow = number_clusters,
+    ncol = repetitions
+  )
+
+  rss_reduced_bootstrap <- colSums(
+    bootstrap_weights *
+      (
+        reduced_crossproduct %*%
+          bootstrap_weights
+      )
+  )
+
+  rss_full_bootstrap <- colSums(
+    bootstrap_weights *
+      (
+        full_crossproduct %*%
+          bootstrap_weights
+      )
+  )
+
+  bootstrap_f <- (
+    pmax(
+      rss_reduced_bootstrap -
+        rss_full_bootstrap,
+      0
+    ) / q
+  ) / (
+    rss_full_bootstrap / residual_df
+  )
+
+  observed_f <- (
+    (
+      deviance(reduced_fit) -
+        deviance(full_fit)
+    ) / q
+  ) / (
+    deviance(full_fit) / residual_df
+  )
+
+  stopifnot(
+    all(is.finite(bootstrap_f))
+  )
+
+  exceedances <- sum(
+    bootstrap_f >= observed_f
+  )
+
+  bootstrap_p <- (
+    1 + exceedances
+  ) / (
+    repetitions + 1
+  )
+
+  list(
+    observed_f = observed_f,
+    bootstrap_statistics = bootstrap_f,
+    p_value = bootstrap_p,
+    clusters = number_clusters,
+    repetitions = repetitions,
+    restrictions = q
+  )
+}
+```
+
+## Wild Bootstrap Estimation
+
+```{r omnibus-wild-bootstrap-estimation}
+set.seed(534)
+
+omnibus_bootstrap_repetitions <- 1999L
+
+omnibus_bootstrap_models <- pmap(
+  omnibus_hypotheses,
+  function(hypothesis, reduced, full) {
+
+    wild_season_bootstrap(
+      reduced_fit =
+        baseline_nested_models[[reduced]],
+      full_fit =
+        baseline_nested_models[[full]],
+      seasons =
+        nba_schedule_train$season,
+      repetitions =
+        omnibus_bootstrap_repetitions
+    )
+  }
+)
+
+names(omnibus_bootstrap_models) <-
+  omnibus_hypotheses$hypothesis
+
+omnibus_bootstrap_results <- imap_dfr(
+  omnibus_bootstrap_models,
+  function(bootstrap_result, hypothesis_name) {
+
+    tibble(
+      hypothesis = hypothesis_name,
+      clusters = bootstrap_result$clusters,
+      repetitions = bootstrap_result$repetitions,
+      restrictions = bootstrap_result$restrictions,
+      observed_F = bootstrap_result$observed_f,
+      bootstrap_95th_percentile = quantile(
+        bootstrap_result$bootstrap_statistics,
+        0.95
+      ),
+      p_value = bootstrap_result$p_value,
+      reject_at_05 =
+        bootstrap_result$p_value < 0.05
+    )
+  }
+)
+
+knitr::kable(
+  omnibus_bootstrap_results,
+  digits = 7
+)
+```
+
+## Bootstrap Null Distributions
+
+```{r omnibus-bootstrap-distributions}
+omnibus_bootstrap_distribution <- imap_dfr(
+  omnibus_bootstrap_models,
+  function(bootstrap_result, hypothesis_name) {
+
+    tibble(
+      hypothesis = hypothesis_name,
+      F_statistic =
+        bootstrap_result$bootstrap_statistics
+    )
+  }
+)
+
+ggplot(
+  omnibus_bootstrap_distribution,
+  aes(x = F_statistic)
+) +
+  geom_histogram(
+    bins = 35,
+    fill = "#2166AC",
+    color = "white"
+  ) +
+  geom_vline(
+    data = omnibus_bootstrap_results,
+    aes(xintercept = observed_F),
+    color = "#D6604D",
+    linewidth = 1,
+    linetype = "dashed"
+  ) +
+  facet_wrap(
+    ~ hypothesis,
+    scales = "free"
+  ) +
+  labs(
+    title = "Omnibus Scheduling Bootstrap Tests",
+    subtitle = "Null distributions; dashed lines indicate observed F-statistics",
+    x = "Partial F-statistic",
+    y = "Bootstrap repetitions"
+  )
+```
+
+## Omnibus Inference Comparison
+
+```{r omnibus-inference-comparison}
+omnibus_inference_comparison <-
+  omnibus_classical_results |>
+  select(
+    hypothesis,
+    reduced,
+    full,
+    partial_R_squared,
+    classical_p = p_value
+  ) |>
+  left_join(
+    omnibus_hac_results |>
+      select(
+        hypothesis,
+        lag_days,
+        p_value
+      ) |>
+      pivot_wider(
+        names_from = lag_days,
+        values_from = p_value,
+        names_prefix = "HAC_"
+      ),
+    by = "hypothesis"
+  ) |>
+  left_join(
+    omnibus_bootstrap_results |>
+      select(
+        hypothesis,
+        bootstrap_p = p_value
+      ),
+    by = "hypothesis"
+  ) |>
+  mutate(
+    all_methods_reject =
+      classical_p < 0.05 &
+      HAC_7 < 0.05 &
+      HAC_14 < 0.05 &
+      HAC_28 < 0.05 &
+      bootstrap_p < 0.05
+  )
+
+knitr::kable(
+  omnibus_inference_comparison,
+  digits = 7
+)
+```
+
+## Omnibus Significance Profiles
+
+```{r omnibus-significance-profiles}
+omnibus_inference_comparison |>
+  select(
+    hypothesis,
+    classical_p,
+    HAC_7,
+    HAC_14,
+    HAC_28,
+    bootstrap_p
+  ) |>
+  pivot_longer(
+    -hypothesis,
+    names_to = "method",
+    values_to = "p_value"
+  ) |>
+  mutate(
+    method = recode(
+      method,
+      classical_p = "Classical F",
+      HAC_7 = "HAC 7 days",
+      HAC_14 = "HAC 14 days",
+      HAC_28 = "HAC 28 days",
+      bootstrap_p = "Wild season bootstrap"
+    ),
+    negative_log_p = -log10(
+      pmax(p_value, .Machine$double.xmin)
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = method,
+      y = negative_log_p,
+      color = hypothesis,
+      group = hypothesis
+    )
+  ) +
+  geom_hline(
+    yintercept = -log10(0.05),
+    color = "gray40",
+    linetype = "dashed"
+  ) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.8) +
+  labs(
+    title = "Scheduling Significance Across Inference Methods",
+    subtitle = "Dashed line indicates nominal 5% significance",
+    x = "Inference method",
+    y = expression(-log[10](p)),
+    color = "Hypothesis"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    )
+  )
+```
+
+# Groupwise Scheduling Significance
+
+## Groupwise Hypothesis Specifications
+
+```{r groupwise-hypothesis-specifications}
+groupwise_reference_groups <- list(
+  M5 = c(
+    "Recovery",
+    "Congestion",
+    "Travel",
+    "Circadian",
+    "Dynamic_fatigue"
+  ),
+
+  M6 = names(
+    schedule_regression_groups
+  )
+)
+
+groupwise_hypotheses <- imap_dfr(
+  groupwise_reference_groups,
+  function(groups, model_name) {
+
+    tibble(
+      reference_model = model_name,
+      group = groups,
+      hypothesis_id = paste(
+        model_name,
+        groups,
+        sep = "__"
+      )
+    )
+  }
+)
+
+knitr::kable(
+  groupwise_hypotheses
+)
+```
+
+## Drop-One-Group Model Estimation
+
+```{r groupwise-reduced-models}
+groupwise_reduced_models <- pmap(
+  groupwise_hypotheses,
+  function(reference_model, group, hypothesis_id) {
+
+    retained_terms <- setdiff(
+      baseline_nested_specifications[[reference_model]],
+      schedule_regression_groups[[group]]
+    )
+
+    reduced_formula <- reformulate(
+      termlabels = retained_terms,
+      response = "point_margin"
+    )
+
+    lm(
+      reduced_formula,
+      data = nba_schedule_train,
+      na.action = na.fail
+    )
+  }
+)
+
+names(groupwise_reduced_models) <-
+  groupwise_hypotheses$hypothesis_id
+
+groupwise_model_validation <- pmap_dfr(
+  groupwise_hypotheses,
+  function(reference_model, group, hypothesis_id) {
+
+    reduced_fit <-
+      groupwise_reduced_models[[hypothesis_id]]
+
+    full_fit <-
+      baseline_nested_models[[reference_model]]
+
+    restriction_names <- setdiff(
+      names(coef(full_fit)),
+      names(coef(reduced_fit))
+    )
+
+    number_restrictions <- length(
+      restriction_names
+    )
+
+    rank_difference <-
+      full_fit$rank - reduced_fit$rank
+
+    tibble(
+      reference_model = reference_model,
+      group = group,
+      observations = nobs(reduced_fit),
+      restrictions = number_restrictions,
+      rank_difference = rank_difference,
+      identical_sample = identical(
+        rownames(model.frame(reduced_fit)),
+        rownames(model.frame(full_fit))
+      ),
+      full_rank =
+        reduced_fit$rank ==
+        length(coef(reduced_fit)),
+      nested = all(
+        names(coef(reduced_fit)) %in%
+          names(coef(full_fit))
+      ),
+      valid_restrictions =
+        number_restrictions == rank_difference
+    )
+  }
+)
+
+knitr::kable(
+  groupwise_model_validation
+)
+
+stopifnot(
+  all(groupwise_model_validation$identical_sample),
+  all(groupwise_model_validation$full_rank),
+  all(groupwise_model_validation$nested),
+  all(groupwise_model_validation$valid_restrictions),
+  all(groupwise_model_validation$restrictions > 0)
+)
+```
+
+## Classical Groupwise F-Tests
+
+```{r groupwise-classical-tests}
+groupwise_classical_results <- pmap_dfr(
+  groupwise_hypotheses,
+  function(reference_model, group, hypothesis_id) {
+
+    reduced_fit <-
+      groupwise_reduced_models[[hypothesis_id]]
+
+    full_fit <-
+      baseline_nested_models[[reference_model]]
+
+    q <- full_fit$rank - reduced_fit$rank
+
+    rss_reduced <- deviance(reduced_fit)
+    rss_full <- deviance(full_fit)
+
+    f_statistic <-
+      ((rss_reduced - rss_full) / q) /
+      (rss_full / df.residual(full_fit))
+
+    tibble(
+      reference_model = reference_model,
+      group = group,
+      hypothesis_id = hypothesis_id,
+      restrictions = q,
+      F_statistic = f_statistic,
+      p_value = pf(
+        f_statistic,
+        df1 = q,
+        df2 = df.residual(full_fit),
+        lower.tail = FALSE
+      ),
+      delta_R_squared =
+        summary(full_fit)$r.squared -
+        summary(reduced_fit)$r.squared,
+      partial_R_squared =
+        (rss_reduced - rss_full) /
+        rss_reduced,
+      RMSE_reduction =
+        sqrt(mean(residuals(reduced_fit)^2)) -
+        sqrt(mean(residuals(full_fit)^2)),
+      delta_AIC =
+        AIC(full_fit) - AIC(reduced_fit),
+      delta_BIC =
+        BIC(full_fit) - BIC(reduced_fit)
+    )
+  }
+)
+
+groupwise_classical_results <-
+  groupwise_classical_results |>
+  group_by(reference_model) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    ),
+    reject_adjusted = adjusted_p < 0.05
+  ) |>
+  ungroup()
+
+knitr::kable(
+  groupwise_classical_results |>
+    select(-hypothesis_id),
+  digits = 7
+)
+```
+
+## Groupwise HAC Wald Tests
+
+```{r groupwise-hac-wald-tests}
+groupwise_hac_results <- map_dfr(
+  omnibus_hac_lags,
+  function(lag_days) {
+
+    pmap_dfr(
+      groupwise_hypotheses,
+      function(reference_model, group, hypothesis_id) {
+
+        reduced_fit <-
+          groupwise_reduced_models[[hypothesis_id]]
+
+        full_fit <-
+          baseline_nested_models[[reference_model]]
+
+        restrictions <- setdiff(
+          names(coef(full_fit)),
+          names(coef(reduced_fit))
+        )
+
+        beta <- coef(full_fit)[restrictions]
+
+        covariance_matrix <-
+          omnibus_hac_covariances[[as.character(lag_days)]][[reference_model]]
+
+        restricted_covariance <- covariance_matrix[
+          restrictions,
+          restrictions,
+          drop = FALSE
+        ]
+
+        eigenvalues <- eigen(
+          restricted_covariance,
+          symmetric = TRUE,
+          only.values = TRUE
+        )$values
+
+        stopifnot(
+          all(is.finite(eigenvalues)),
+          min(eigenvalues) > 0
+        )
+
+        wald_statistic <- as.numeric(
+          crossprod(
+            beta,
+            solve(
+              restricted_covariance,
+              beta
+            )
+          )
+        )
+
+        q <- length(restrictions)
+
+        tibble(
+          reference_model = reference_model,
+          group = group,
+          hypothesis_id = hypothesis_id,
+          lag_days = lag_days,
+          restrictions = q,
+          Wald_statistic = wald_statistic,
+          p_value = pchisq(
+            wald_statistic,
+            df = q,
+            lower.tail = FALSE
+          )
+        )
+      }
+    )
+  }
+)
+
+groupwise_hac_results <-
+  groupwise_hac_results |>
+  group_by(
+    reference_model,
+    lag_days
+  ) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    ),
+    reject_adjusted = adjusted_p < 0.05
+  ) |>
+  ungroup()
+
+knitr::kable(
+  groupwise_hac_results |>
+    filter(lag_days == 14) |>
+    select(-hypothesis_id),
+  digits = 7
+)
+```
+
+## Groupwise Wild Season Bootstrap
+
+```{r groupwise-wild-bootstrap}
+set.seed(534)
+
+groupwise_bootstrap_models <- pmap(
+  groupwise_hypotheses,
+  function(reference_model, group, hypothesis_id) {
+
+    wild_season_bootstrap(
+      reduced_fit =
+        groupwise_reduced_models[[hypothesis_id]],
+      full_fit =
+        baseline_nested_models[[reference_model]],
+      seasons =
+        nba_schedule_train$season,
+      repetitions = 1999L
+    )
+  }
+)
+
+names(groupwise_bootstrap_models) <-
+  groupwise_hypotheses$hypothesis_id
+
+groupwise_bootstrap_results <- imap_dfr(
+  groupwise_bootstrap_models,
+  function(bootstrap_result, hypothesis_id) {
+
+    tibble(
+      hypothesis_id = hypothesis_id,
+      clusters = bootstrap_result$clusters,
+      repetitions = bootstrap_result$repetitions,
+      observed_F = bootstrap_result$observed_f,
+      critical_value_95 = quantile(
+        bootstrap_result$bootstrap_statistics,
+        0.95
+      ),
+      p_value = bootstrap_result$p_value
+    )
+  }
+) |>
+  left_join(
+    groupwise_hypotheses,
+    by = "hypothesis_id"
+  ) |>
+  group_by(reference_model) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    ),
+    reject_adjusted = adjusted_p < 0.05
+  ) |>
+  ungroup()
+
+knitr::kable(
+  groupwise_bootstrap_results |>
+    select(
+      reference_model,
+      group,
+      clusters,
+      repetitions,
+      observed_F,
+      critical_value_95,
+      p_value,
+      adjusted_p,
+      reject_adjusted
+    ),
+  digits = 7
+)
+```
+
+## Combined Groupwise Inference
+
+```{r groupwise-inference-comparison}
+groupwise_inference_comparison <-
+  groupwise_classical_results |>
+  select(
+    reference_model,
+    group,
+    hypothesis_id,
+    restrictions,
+    partial_R_squared,
+    delta_R_squared,
+    classical_p = p_value,
+    classical_adjusted = adjusted_p
+  ) |>
+  left_join(
+    groupwise_hac_results |>
+      select(
+        hypothesis_id,
+        lag_days,
+        adjusted_p
+      ) |>
+      pivot_wider(
+        names_from = lag_days,
+        values_from = adjusted_p,
+        names_prefix = "HAC_adjusted_"
+      ),
+    by = "hypothesis_id"
+  ) |>
+  left_join(
+    groupwise_bootstrap_results |>
+      select(
+        hypothesis_id,
+        bootstrap_p = p_value,
+        bootstrap_adjusted = adjusted_p
+      ),
+    by = "hypothesis_id"
+  ) |>
+  mutate(
+    all_adjusted_methods_reject =
+      classical_adjusted < 0.05 &
+      HAC_adjusted_7 < 0.05 &
+      HAC_adjusted_14 < 0.05 &
+      HAC_adjusted_28 < 0.05 &
+      bootstrap_adjusted < 0.05
+  )
+
+knitr::kable(
+  groupwise_inference_comparison |>
+    select(-hypothesis_id),
+  digits = 7
+)
+```
+
+## Groupwise Incremental Explanatory Power
+
+```{r groupwise-partial-r-squared-plot}
+groupwise_inference_comparison |>
+  mutate(
+    group = forcats::fct_reorder(
+      group,
+      partial_R_squared,
+      .fun = max
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = partial_R_squared,
+      y = group,
+      fill = all_adjusted_methods_reject
+    )
+  ) +
+  geom_col(width = 0.70) +
+  geom_text(
+    aes(
+      label = scales::percent(
+        partial_R_squared,
+        accuracy = 0.001
+      )
+    ),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  facet_wrap(
+    ~ reference_model,
+    ncol = 2
+  ) +
+  scale_fill_manual(
+    values = c(
+      "TRUE" = "#2166AC",
+      "FALSE" = "#A9B4BF"
+    ),
+    labels = c(
+      "TRUE" = "Yes",
+      "FALSE" = "No"
+    )
+  ) +
+  scale_x_continuous(
+    labels = scales::percent,
+    expand = expansion(
+      mult = c(0, 0.30)
+    )
+  ) +
+  labs(
+    title = "Unique Scheduling Group Contributions",
+    subtitle = "Drop-one-group comparisons",
+    x = "Partial R-squared",
+    y = NULL,
+    fill = "Significant across\nadjusted tests"
+  )
+```
+
+## Groupwise Significance Heatmap
+
+```{r groupwise-significance-heatmap}
+groupwise_inference_comparison |>
+  select(
+    reference_model,
+    group,
+    classical_adjusted,
+    HAC_adjusted_7,
+    HAC_adjusted_14,
+    HAC_adjusted_28,
+    bootstrap_adjusted
+  ) |>
+  pivot_longer(
+    -c(reference_model, group),
+    names_to = "method",
+    values_to = "adjusted_p"
+  ) |>
+  mutate(
+    method = factor(
+      method,
+      levels = c(
+        "classical_adjusted",
+        "HAC_adjusted_7",
+        "HAC_adjusted_14",
+        "HAC_adjusted_28",
+        "bootstrap_adjusted"
+      ),
+      labels = c(
+        "Classical F",
+        "HAC 7d",
+        "HAC 14d",
+        "HAC 28d",
+        "Bootstrap"
+      )
+    ),
+    significant = adjusted_p < 0.05,
+    p_label = if_else(
+      adjusted_p < 0.001,
+      "<0.001",
+      sprintf("%.3f", adjusted_p)
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = method,
+      y = group,
+      fill = significant
+    )
+  ) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.8
+  ) +
+  geom_text(
+    aes(label = p_label),
+    size = 3.4
+  ) +
+  facet_wrap(
+    ~ reference_model,
+    ncol = 1
+  ) +
+  scale_fill_manual(
+    values = c(
+      "TRUE" = "#80B1D3",
+      "FALSE" = "#E5E7EB"
+    ),
+    labels = c(
+      "TRUE" = "Reject",
+      "FALSE" = "Fail to reject"
+    )
+  ) +
+  labs(
+    title = "Groupwise Scheduling Significance",
+    subtitle = "Holm-adjusted p-values within each model and method",
+    x = NULL,
+    y = NULL,
+    fill = "Decision at 5%"
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    )
+  )
+```
+
+## Reference Model Sensitivity
+
+```{r groupwise-reference-model-sensitivity}
+groupwise_reference_sensitivity <-
+  groupwise_inference_comparison |>
+  select(
+    reference_model,
+    group,
+    partial_R_squared,
+    HAC_adjusted_14,
+    bootstrap_adjusted,
+    all_adjusted_methods_reject
+  ) |>
+  pivot_wider(
+    names_from = reference_model,
+    values_from = c(
+      partial_R_squared,
+      HAC_adjusted_14,
+      bootstrap_adjusted,
+      all_adjusted_methods_reject
+    )
+  ) |>
+  filter(
+    !is.na(partial_R_squared_M5),
+    !is.na(partial_R_squared_M6)
+  ) |>
+  mutate(
+    change_partial_R_squared =
+      partial_R_squared_M6 -
+      partial_R_squared_M5
+  )
+
+knitr::kable(
+  groupwise_reference_sensitivity,
+  digits = 7
+)
+```
+
+# Practical Scheduling Effect Sizes
+
+## Recovery Contrast Specifications
+
+```{r practical-recovery-contrasts}
+recovery_contrast_specifications <- list(
+  Home_B2B = c(
+    "home_rest_category0 days" = 1
+  ),
+
+  Away_B2B = c(
+    "away_rest_category0 days" = 1
+  ),
+
+  Both_B2B = c(
+    "home_rest_category0 days" = 1,
+    "away_rest_category0 days" = 1
+  ),
+
+  Rest_advantage_switch = c(
+    "home_rest_category0 days" = -1,
+    "away_rest_category0 days" = 1
+  ),
+
+  Home_two_days = c(
+    "home_rest_category2 days" = 1
+  ),
+
+  Away_two_days = c(
+    "away_rest_category2 days" = 1
+  ),
+
+  Home_three_plus_days = c(
+    "home_rest_category3+ days" = 1
+  ),
+
+  Away_three_plus_days = c(
+    "away_rest_category3+ days" = 1
+  )
+)
+
+recovery_contrast_labels <- c(
+  Home_B2B = "Home team back-to-back",
+  Away_B2B = "Away team back-to-back",
+  Both_B2B = "Both teams back-to-back",
+  Rest_advantage_switch = "Rest advantage switches to home",
+  Home_two_days = "Home team: two rest days",
+  Away_two_days = "Away team: two rest days",
+  Home_three_plus_days = "Home team: three or more rest days",
+  Away_three_plus_days = "Away team: three or more rest days"
+)
+```
+
+## Robust Linear Contrast Function
+
+```{r practical-linear-contrast-function}
+calculate_linear_contrast <- function(
+    fitted_model,
+    covariance_matrix,
+    weights,
+    confidence_level = 0.95
+) {
+
+  coefficients <- coef(fitted_model)
+
+  stopifnot(
+    all(names(weights) %in% names(coefficients)),
+    identical(
+      names(coefficients),
+      rownames(covariance_matrix)
+    ),
+    identical(
+      names(coefficients),
+      colnames(covariance_matrix)
+    )
+  )
+
+  contrast_vector <- setNames(
+    numeric(length(coefficients)),
+    names(coefficients)
+  )
+
+  contrast_vector[names(weights)] <- weights
+
+  estimate_value <- sum(
+    contrast_vector * coefficients
+  )
+
+  variance_value <- as.numeric(
+    crossprod(
+      contrast_vector,
+      covariance_matrix %*% contrast_vector
+    )
+  )
+
+  stopifnot(
+    is.finite(variance_value),
+    variance_value > 0
+  )
+
+  standard_error <- sqrt(variance_value)
+
+  z_value <- estimate_value / standard_error
+
+  critical_value <- qnorm(
+    1 - (1 - confidence_level) / 2
+  )
+
+  tibble(
+    estimate = estimate_value,
+    std_error = standard_error,
+    z_statistic = z_value,
+    p_value = 2 * pnorm(
+      -abs(z_value)
+    ),
+    conf_low =
+      estimate_value -
+      critical_value * standard_error,
+    conf_high =
+      estimate_value +
+      critical_value * standard_error
+  )
+}
+```
+
+## Recovery Effect Estimation
+
+```{r practical-recovery-effect-estimation}
+practical_reference_models <- c(
+  "M4",
+  "M5",
+  "M6"
+)
+
+practical_recovery_results <- map_dfr(
+  practical_reference_models,
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    covariance_matrix <-
+      omnibus_hac_covariances[["14"]][[model_name]]
+
+    imap_dfr(
+      recovery_contrast_specifications,
+      function(weights, contrast_name) {
+
+        calculate_linear_contrast(
+          fitted_model,
+          covariance_matrix,
+          weights
+        ) |>
+          mutate(
+            model = model_name,
+            contrast = contrast_name,
+            scenario = unname(
+              recovery_contrast_labels[contrast_name]
+            ),
+            .before = 1
+          )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  practical_recovery_results,
+  digits = 5
+)
+```
+
+## Back-to-Back Penalties by Game Location
+
+```{r practical-b2b-penalties}
+practical_b2b_penalties <-
+  practical_recovery_results |>
+  filter(
+    contrast %in% c(
+      "Home_B2B",
+      "Away_B2B"
+    )
+  ) |>
+  mutate(
+    location = if_else(
+      contrast == "Home_B2B",
+      "Home",
+      "Away"
+    ),
+    penalty = if_else(
+      location == "Home",
+      -estimate,
+      estimate
+    ),
+    penalty_low = if_else(
+      location == "Home",
+      -conf_high,
+      conf_low
+    ),
+    penalty_high = if_else(
+      location == "Home",
+      -conf_low,
+      conf_high
+    )
+  )
+
+knitr::kable(
+  practical_b2b_penalties |>
+    select(
+      model,
+      location,
+      penalty,
+      penalty_low,
+      penalty_high,
+      p_value
+    ),
+  digits = 5
+)
+
+ggplot(
+  practical_b2b_penalties,
+  aes(
+    x = model,
+    y = penalty,
+    color = location
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_pointrange(
+    aes(
+      ymin = penalty_low,
+      ymax = penalty_high
+    ),
+    position = position_dodge(
+      width = 0.35
+    ),
+    linewidth = 0.75
+  ) +
+  scale_color_manual(
+    values = c(
+      "Home" = "#2166AC",
+      "Away" = "#D6604D"
+    )
+  ) +
+  labs(
+    title = "Estimated Back-to-Back Penalties",
+    subtitle = "14-day calendar HAC confidence intervals",
+    x = "Model specification",
+    y = "Estimated points lost",
+    color = "Team location"
+  )
+```
+
+## Home-Away Recovery Asymmetry
+
+```{r practical-recovery-asymmetry}
+practical_asymmetry_results <- map_dfr(
+  practical_reference_models,
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    covariance_matrix <-
+      omnibus_hac_covariances[["14"]][[model_name]]
+
+    asymmetry_specifications <- list(
+      B2B = c(
+        "home_rest_category0 days" = 1,
+        "away_rest_category0 days" = 1
+      ),
+
+      Two_days = c(
+        "home_rest_category2 days" = 1,
+        "away_rest_category2 days" = 1
+      ),
+
+      Three_plus_days = c(
+        "home_rest_category3+ days" = 1,
+        "away_rest_category3+ days" = 1
+      )
+    )
+
+    imap_dfr(
+      asymmetry_specifications,
+      function(weights, rest_name) {
+
+        calculate_linear_contrast(
+          fitted_model,
+          covariance_matrix,
+          weights
+        ) |>
+          mutate(
+            model = model_name,
+            rest_condition = rest_name,
+            .before = 1
+          )
+      }
+    )
+  }
+) |>
+  group_by(model) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    )
+  ) |>
+  ungroup()
+
+knitr::kable(
+  practical_asymmetry_results,
+  digits = 5
+)
+```
+
+## Joint Recovery Scenario Estimates
+
+```{r practical-joint-recovery-scenarios}
+practical_rest_levels <- c(
+  "0 days",
+  "1 day",
+  "2 days",
+  "3+ days"
+)
+
+practical_rest_scenarios <- expand_grid(
+  home_rest = practical_rest_levels,
+  away_rest = practical_rest_levels
+)
+
+practical_joint_rest_results <- map_dfr(
+  practical_reference_models,
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    covariance_matrix <-
+      omnibus_hac_covariances[["14"]][[model_name]]
+
+    pmap_dfr(
+      practical_rest_scenarios,
+      function(home_rest, away_rest) {
+
+        weights <- numeric(0)
+
+        if (home_rest != "1 day") {
+
+          weights <- c(
+            weights,
+            setNames(
+              1,
+              paste0(
+                "home_rest_category",
+                home_rest
+              )
+            )
+          )
+        }
+
+        if (away_rest != "1 day") {
+
+          weights <- c(
+            weights,
+            setNames(
+              1,
+              paste0(
+                "away_rest_category",
+                away_rest
+              )
+            )
+          )
+        }
+
+        contrast_result <- if (
+          length(weights) == 0
+        ) {
+
+          tibble(
+            estimate = 0,
+            std_error = 0,
+            z_statistic = NA_real_,
+            p_value = NA_real_,
+            conf_low = 0,
+            conf_high = 0
+          )
+
+        } else {
+
+          calculate_linear_contrast(
+            fitted_model,
+            covariance_matrix,
+            weights
+          )
+        }
+
+        contrast_result |>
+          mutate(
+            model = model_name,
+            home_rest = home_rest,
+            away_rest = away_rest,
+            .before = 1
+          )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  practical_joint_rest_results |>
+    filter(model == "M4"),
+  digits = 4
+)
+```
+
+## Joint Recovery Scenario Heatmap
+
+```{r practical-joint-rest-heatmap}
+practical_joint_rest_results |>
+  mutate(
+    home_rest = factor(
+      home_rest,
+      levels = rev(practical_rest_levels)
+    ),
+    away_rest = factor(
+      away_rest,
+      levels = practical_rest_levels
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = away_rest,
+      y = home_rest,
+      fill = estimate
+    )
+  ) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.8
+  ) +
+  geom_text(
+    aes(
+      label = sprintf(
+        "%+.2f",
+        estimate
+      )
+    ),
+    size = 4
+  ) +
+  facet_wrap(
+    ~ model,
+    nrow = 1
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0
+  ) +
+  coord_equal() +
+  labs(
+    title = "Estimated Joint Recovery Effects",
+    subtitle = "Relative to both teams having one rest day",
+    x = "Away team rest",
+    y = "Home team rest",
+    fill = "Change in\nhome margin"
+  )
+```
+
+## Illustrative Win Probability Translation
+
+```{r practical-win-probability-translation}
+practical_reference_margins <- c(
+  -10, -5, 0, 5, 10
+)
+
+practical_probability_scenarios <- expand_grid(
+  model = practical_reference_models,
+  baseline_margin = practical_reference_margins,
+  contrast = c(
+    "Home_B2B",
+    "Away_B2B",
+    "Both_B2B",
+    "Rest_advantage_switch"
+  )
+)
+
+practical_residual_scales <- map_dfr(
+  practical_reference_models,
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    tibble(
+      model = model_name,
+      residual_scale =
+        summary(fitted_model)$sigma
+    )
+  }
+)
+
+practical_win_probability_results <-
+  practical_probability_scenarios |>
+  left_join(
+    practical_recovery_results |>
+      select(
+        model,
+        contrast,
+        estimate
+      ),
+    by = c("model", "contrast")
+  ) |>
+  left_join(
+    practical_residual_scales,
+    by = "model"
+  ) |>
+  mutate(
+    adjusted_margin =
+      baseline_margin + estimate,
+
+    baseline_probability = pnorm(
+      baseline_margin / residual_scale
+    ),
+
+    adjusted_probability = pnorm(
+      adjusted_margin / residual_scale
+    ),
+
+    probability_change_pp =
+      100 * (
+        adjusted_probability -
+        baseline_probability
+      )
+  )
+
+knitr::kable(
+  practical_win_probability_results |>
+    filter(model == "M4"),
+  digits = 4
+)
+```
+
+## Win Probability Sensitivity Profiles
+
+```{r practical-win-probability-plot}
+practical_win_probability_results |>
+  filter(model == "M4") |>
+  mutate(
+    scenario = unname(
+      recovery_contrast_labels[contrast]
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = baseline_margin,
+      y = probability_change_pp,
+      color = scenario
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(
+    linewidth = 0.9
+  ) +
+  geom_point(
+    size = 2.5
+  ) +
+  scale_x_continuous(
+    breaks = practical_reference_margins
+  ) +
+  labs(
+    title = "Illustrative Scheduling Effects on Win Probability",
+    subtitle = "Normal residual approximation; Model M4",
+    x = "Expected margin before recovery adjustment",
+    y = "Home win probability change (percentage points)",
+    color = "Recovery scenario"
+  )
+```
+
+## Circadian Contrast Specifications
+
+```{r practical-circadian-specifications}
+circadian_contrast_specifications <- list(
+  Home_advance = c(
+    clock_advance_hours = 1
+  ),
+
+  Home_delay = c(
+    clock_delay_hours = 1
+  ),
+
+  Away_advance = c(
+    opp_clock_advance_hours = 1
+  ),
+
+  Away_delay = c(
+    opp_clock_delay_hours = 1
+  ),
+
+  Home_advance_vs_delay = c(
+    clock_advance_hours = 1,
+    clock_delay_hours = -1
+  ),
+
+  Away_advance_vs_delay = c(
+    opp_clock_advance_hours = 1,
+    opp_clock_delay_hours = -1
+  )
+)
+```
+
+## Circadian Effect Estimation
+
+```{r practical-circadian-effects}
+practical_circadian_results <- map_dfr(
+  c("M5", "M6"),
+  function(model_name) {
+
+    fitted_model <-
+      baseline_nested_models[[model_name]]
+
+    covariance_matrix <-
+      omnibus_hac_covariances[["14"]][[model_name]]
+
+    imap_dfr(
+      circadian_contrast_specifications,
+      function(weights, contrast_name) {
+
+        calculate_linear_contrast(
+          fitted_model,
+          covariance_matrix,
+          weights
+        ) |>
+          mutate(
+            model = model_name,
+            contrast = contrast_name,
+            .before = 1
+          )
+      }
+    )
+  }
+) |>
+  group_by(model) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    )
+  ) |>
+  ungroup()
+
+knitr::kable(
+  practical_circadian_results,
+  digits = 5
+)
+```
+
+## Circadian Directional Effects
+
+```{r practical-circadian-directional-effects}
+practical_circadian_directional <-
+  practical_circadian_results |>
+  filter(
+    contrast %in% c(
+      "Home_advance",
+      "Home_delay",
+      "Away_advance",
+      "Away_delay"
+    )
+  ) |>
+  mutate(
+    location = if_else(
+      str_starts(contrast, "Home"),
+      "Home",
+      "Away"
+    ),
+
+    direction = if_else(
+      str_ends(contrast, "advance"),
+      "Clock advance",
+      "Clock delay"
+    ),
+
+    team_margin_effect = if_else(
+      location == "Home",
+      estimate,
+      -estimate
+    ),
+
+    team_conf_low = if_else(
+      location == "Home",
+      conf_low,
+      -conf_high
+    ),
+
+    team_conf_high = if_else(
+      location == "Home",
+      conf_high,
+      -conf_low
+    )
+  )
+
+knitr::kable(
+  practical_circadian_directional |>
+    select(
+      model,
+      location,
+      direction,
+      team_margin_effect,
+      team_conf_low,
+      team_conf_high,
+      p_value,
+      adjusted_p
+    ),
+  digits = 5
+)
+```
+
+## Circadian Exposure Support
+
+```{r practical-circadian-support}
+practical_circadian_support <- map_dfr(
+  c(
+    "clock_advance_hours",
+    "clock_delay_hours",
+    "opp_clock_advance_hours",
+    "opp_clock_delay_hours"
+  ),
+  function(feature_name) {
+
+    x <- nba_schedule_train[[feature_name]]
+
+    map_dfr(
+      1:3,
+      function(hours_value) {
+
+        tibble(
+          feature = feature_name,
+          hours = hours_value,
+          observations_at_least =
+            sum(x >= hours_value),
+          proportion_at_least =
+            mean(x >= hours_value),
+          maximum_observed = max(x)
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  practical_circadian_support,
+  digits = 4
+)
+```
+
+## Circadian Dose Profiles
+
+```{r practical-circadian-dose-profiles}
+practical_circadian_dose <-
+  practical_circadian_directional |>
+  tidyr::crossing(
+    hours = 0:3
+  ) |>
+  mutate(
+    margin_effect =
+      hours * team_margin_effect,
+
+    lower_bound =
+      hours * team_conf_low,
+
+    upper_bound =
+      hours * team_conf_high
+  )
+
+ggplot(
+  practical_circadian_dose,
+  aes(
+    x = hours,
+    y = margin_effect,
+    color = direction,
+    fill = direction
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_ribbon(
+    aes(
+      ymin = lower_bound,
+      ymax = upper_bound
+    ),
+    alpha = 0.13,
+    color = NA
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.5) +
+  facet_grid(
+    location ~ model
+  ) +
+  scale_x_continuous(
+    breaks = 0:3
+  ) +
+  scale_color_manual(
+    values = c(
+      "Clock advance" = "#D6604D",
+      "Clock delay" = "#2166AC"
+    )
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Clock advance" = "#D6604D",
+      "Clock delay" = "#2166AC"
+    )
+  ) +
+  labs(
+    title = "Direction-Specific Circadian Associations",
+    subtitle = "Conditional linear effects with pointwise HAC intervals",
+    x = "Hours of clock disruption",
+    y = "Change in own-team point margin",
+    color = "Direction",
+    fill = "Direction"
+  )
+```
+
+## Season-Level Recovery Reference
+
+```{r practical-season-recovery-reference}
+recovery_reference_model <-
+  baseline_nested_models[["M4"]]
+
+recovery_reference_scale <-
+  summary(recovery_reference_model)$sigma
+
+nba_recovery_reference <- nba_schedule_train |>
+  mutate(
+    home_rest_category = factor(
+      rep("1 day", n()),
+      levels = levels(
+        nba_schedule_train$home_rest_category
+      )
+    ),
+
+    away_rest_category = factor(
+      rep("1 day", n()),
+      levels = levels(
+        nba_schedule_train$away_rest_category
+      )
+    )
+  )
+
+recovery_observed_margin <- as.numeric(
+  predict(
+    recovery_reference_model,
+    newdata = nba_schedule_train
+  )
+)
+
+recovery_reference_margin <- as.numeric(
+  predict(
+    recovery_reference_model,
+    newdata = nba_recovery_reference
+  )
+)
+
+recovery_game_effects <- nba_schedule_train |>
+  transmute(
+    game_id,
+    season,
+    game_date,
+    team_id,
+    opponent_id,
+    team_name,
+    opponent_name,
+    rest_days,
+    opp_rest_days,
+
+    observed_margin =
+      recovery_observed_margin,
+
+    reference_margin =
+      recovery_reference_margin,
+
+    recovery_margin_effect =
+      observed_margin - reference_margin,
+
+    observed_probability = pnorm(
+      observed_margin /
+        recovery_reference_scale
+    ),
+
+    reference_probability = pnorm(
+      reference_margin /
+        recovery_reference_scale
+    ),
+
+    recovery_win_effect =
+      observed_probability -
+      reference_probability
+  )
+
+stopifnot(
+  nrow(recovery_game_effects) ==
+    nrow(nba_schedule_train),
+
+  all(is.finite(
+    recovery_game_effects$recovery_win_effect
+  ))
+)
+
+rm(nba_recovery_reference)
+```
+
+## Team-Level Recovery Effects
+
+```{r practical-team-recovery-effects}
+recovery_team_game_effects <- bind_rows(
+  recovery_game_effects |>
+    transmute(
+      game_id,
+      season,
+      team_id,
+      team_name,
+      location = "Home",
+      rest_days,
+      opponent_rest_days = opp_rest_days,
+      recovery_margin_effect,
+      observed_probability,
+      reference_probability,
+      recovery_win_effect
+    ),
+
+  recovery_game_effects |>
+    transmute(
+      game_id,
+      season,
+      team_id = opponent_id,
+      team_name = opponent_name,
+      location = "Away",
+      opponent_rest_days = rest_days,
+      rest_days = opp_rest_days,
+      recovery_margin_effect =
+        -recovery_margin_effect,
+      observed_probability =
+        1 - observed_probability,
+      reference_probability =
+        1 - reference_probability,
+      recovery_win_effect =
+        -recovery_win_effect
+    )
+)
+
+recovery_reciprocal_validation <-
+  recovery_team_game_effects |>
+  group_by(game_id) |>
+  summarise(
+    observations = n(),
+
+    reciprocal_rest = all(
+      rest_days == rev(opponent_rest_days)
+    ),
+
+    margin_effect_sum = sum(
+      recovery_margin_effect
+    ),
+
+    win_effect_sum = sum(
+      recovery_win_effect
+    ),
+
+    observed_probability_sum = sum(
+      observed_probability
+    ),
+
+    reference_probability_sum = sum(
+      reference_probability
+    ),
+
+    .groups = "drop"
+  )
+
+recovery_conservation_checks <- tibble(
+  check = c(
+    "Two team observations per game",
+    "Unique team-game identifiers",
+    "Reciprocal rest values",
+    "Balanced back-to-back counts",
+    "Conservation of margin effects",
+    "Conservation of expected-win effects",
+    "Observed probabilities sum to one",
+    "Reference probabilities sum to one"
+  ),
+
+  passed = c(
+    all(
+      recovery_reciprocal_validation$observations == 2
+    ),
+
+    !anyDuplicated(
+      recovery_team_game_effects[
+        c("game_id", "team_id")
+      ]
+    ),
+
+    all(
+      recovery_reciprocal_validation$reciprocal_rest
+    ),
+
+    sum(
+      recovery_team_game_effects$rest_days == 0
+    ) ==
+      sum(
+        recovery_team_game_effects$opponent_rest_days == 0
+      ),
+
+    all(
+      abs(
+        recovery_reciprocal_validation$margin_effect_sum
+      ) < 1e-8
+    ),
+
+    all(
+      abs(
+        recovery_reciprocal_validation$win_effect_sum
+      ) < 1e-8
+    ),
+
+    all(
+      abs(
+        recovery_reciprocal_validation$observed_probability_sum - 1
+      ) < 1e-8
+    ),
+
+    all(
+      abs(
+        recovery_reciprocal_validation$reference_probability_sum - 1
+      ) < 1e-8
+    )
+  )
+)
+
+knitr::kable(
+  recovery_conservation_checks
+)
+
+stopifnot(
+  all(recovery_conservation_checks$passed)
+)
+```
+
+## Team-Season Coverage
+
+```{r practical-team-season-coverage}
+recovery_eligible_team_games <- bind_rows(
+  nba_baseline_train |>
+    select(season, team_id),
+
+  nba_baseline_train |>
+    transmute(
+      season,
+      team_id = opponent_id
+    )
+) |>
+  dplyr::count(
+    season,
+    team_id,
+    name = "eligible_games"
+  )
+
+recovery_team_season_effects <-
+  recovery_team_game_effects |>
+  group_by(season, team_id) |>
+  summarise(
+    team_name = dplyr::last(team_name),
+    modeled_games = n(),
+
+    home_games = sum(
+      location == "Home"
+    ),
+
+    away_games = sum(
+      location == "Away"
+    ),
+
+    own_b2b = sum(
+      rest_days == 0
+    ),
+
+    opponent_b2b = sum(
+      opponent_rest_days == 0
+    ),
+
+    b2b_disadvantage =
+      own_b2b - opponent_b2b,
+
+    cumulative_margin_effect =
+      sum(recovery_margin_effect),
+
+    mean_margin_effect =
+      mean(recovery_margin_effect),
+
+    observed_expected_wins =
+      sum(observed_probability),
+
+    reference_expected_wins =
+      sum(reference_probability),
+
+    recovery_expected_wins =
+      sum(recovery_win_effect),
+
+    .groups = "drop"
+  ) |>
+  left_join(
+    recovery_eligible_team_games,
+    by = c("season", "team_id")
+  ) |>
+  mutate(
+    coverage =
+      modeled_games / eligible_games,
+
+    recovery_wins_per_82 =
+      82 * recovery_expected_wins /
+        modeled_games
+  )
+
+stopifnot(
+  all(
+    recovery_team_season_effects$coverage > 0 &
+      recovery_team_season_effects$coverage <= 1
+  )
+)
+```
+
+## Team-Season Recovery Distribution
+
+```{r practical-team-season-distribution}
+recovery_season_effect_summary <-
+  recovery_team_season_effects |>
+  summarise(
+    team_seasons = n(),
+
+    median_coverage = median(coverage),
+
+    minimum_coverage = min(coverage),
+
+    mean_expected_wins =
+      mean(recovery_expected_wins),
+
+    sd_expected_wins =
+      sd(recovery_expected_wins),
+
+    minimum_expected_wins =
+      min(recovery_expected_wins),
+
+    p05_expected_wins = quantile(
+      recovery_expected_wins, 0.05
+    ),
+
+    median_expected_wins =
+      median(recovery_expected_wins),
+
+    p95_expected_wins = quantile(
+      recovery_expected_wins, 0.95
+    ),
+
+    maximum_expected_wins =
+      max(recovery_expected_wins),
+
+    minimum_wins_per_82 =
+      min(recovery_wins_per_82),
+
+    maximum_wins_per_82 =
+      max(recovery_wins_per_82)
+  )
+
+knitr::kable(
+  recovery_season_effect_summary,
+  digits = 4
+)
+```
+
+## Recovery Burden Extremes
+
+```{r practical-recovery-burden-extremes}
+recovery_extreme_columns <- c(
+  "season",
+  "team_name",
+  "modeled_games",
+  "coverage",
+  "own_b2b",
+  "opponent_b2b",
+  "recovery_expected_wins",
+  "recovery_wins_per_82"
+)
+
+knitr::kable(
+  recovery_team_season_effects |>
+    slice_min(
+      recovery_expected_wins,
+      n = 10,
+      with_ties = FALSE
+    ) |>
+    select(
+      all_of(recovery_extreme_columns)
+    ),
+  digits = 4
+)
+
+knitr::kable(
+  recovery_team_season_effects |>
+    slice_max(
+      recovery_expected_wins,
+      n = 10,
+      with_ties = FALSE
+    ) |>
+    select(
+      all_of(recovery_extreme_columns)
+    ),
+  digits = 4
+)
+```
+
+## Historical Recovery Burden Distribution
+
+```{r practical-recovery-burden-distribution}
+ggplot(
+  recovery_team_season_effects,
+  aes(x = recovery_expected_wins)
+) +
+  geom_histogram(
+    bins = 30,
+    fill = "#2166AC",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "#D6604D"
+  ) +
+  labs(
+    title = "Distribution of Estimated Team-Season Recovery Effects",
+    subtitle = "Modeled games relative to both teams having one rest day",
+    x = "Illustrative change in expected wins",
+    y = "Team-seasons"
+  )
+```
+
+## Back-to-Back Imbalance and Season Effects
+
+```{r practical-b2b-imbalance}
+recovery_imbalance_summary <-
+  recovery_team_season_effects |>
+  summarise(
+    pearson_correlation = cor(
+      b2b_disadvantage,
+      recovery_expected_wins,
+      method = "pearson"
+    ),
+
+    spearman_correlation = cor(
+      b2b_disadvantage,
+      recovery_expected_wins,
+      method = "spearman"
+    )
+  )
+
+knitr::kable(
+  recovery_imbalance_summary,
+  digits = 4
+)
+
+ggplot(
+  recovery_team_season_effects,
+  aes(
+    x = b2b_disadvantage,
+    y = recovery_expected_wins
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_point(
+    color = "#2166AC",
+    alpha = 0.55,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = FALSE,
+    color = "#D6604D"
+  ) +
+  labs(
+    title = "Back-to-Back Imbalance and Recovery Burden",
+    subtitle = "Training-sample team-season associations",
+    x = "Own back-to-backs minus opponent back-to-backs",
+    y = "Illustrative change in expected wins"
+  )
+```
+
+## Historical Recovery Burden Dispersion
+
+```{r practical-historical-recovery-dispersion}
+recovery_annual_dispersion <-
+  recovery_team_season_effects |>
+  group_by(season) |>
+  summarise(
+    teams = n(),
+    modeled_games = sum(modeled_games),
+    mean_coverage = mean(coverage),
+
+    mean_expected_wins =
+      mean(recovery_expected_wins),
+
+    sd_expected_wins =
+      sd(recovery_expected_wins),
+
+    minimum_expected_wins =
+      min(recovery_expected_wins),
+
+    maximum_expected_wins =
+      max(recovery_expected_wins),
+
+    expected_win_range =
+      maximum_expected_wins -
+        minimum_expected_wins,
+
+    sd_wins_per_82 =
+      sd(recovery_wins_per_82),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  recovery_annual_dispersion,
+  digits = 4
+)
+
+ggplot(
+  recovery_annual_dispersion,
+  aes(x = season)
+) +
+  geom_ribbon(
+    aes(
+      ymin = minimum_expected_wins,
+      ymax = maximum_expected_wins
+    ),
+    fill = "#2166AC",
+    alpha = 0.18
+  ) +
+  geom_line(
+    aes(y = minimum_expected_wins),
+    color = "#D6604D",
+    linewidth = 0.8
+  ) +
+  geom_line(
+    aes(y = maximum_expected_wins),
+    color = "#2166AC",
+    linewidth = 0.8
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 2)
+  ) +
+  labs(
+    title = "Historical Dispersion of Recovery Burden",
+    subtitle = "Minimum and maximum modeled team-season expected-win effects",
+    x = "Season",
+    y = "Illustrative change in expected wins"
+  )
+```
+
+# Regression Diagnostics and Practical Equivalence
+
+## Residual Distribution Diagnostics
+
+```{r baseline-residual-diagnostics}
+diagnostic_model_names <- c(
+  "M3", "M4", "M5", "M6"
+)
+
+baseline_residual_diagnostics <- map_dfr(
+  diagnostic_model_names,
+  function(model_name) {
+
+    fitted_model <- baseline_nested_models[[model_name]]
+
+    e <- residuals(fitted_model)
+    centered_e <- e - mean(e)
+    residual_scale <- sqrt(mean(centered_e^2))
+
+    standardized_e <- rstandard(fitted_model)
+
+    tibble(
+      model = model_name,
+      observations = length(e),
+      mean_residual = mean(e),
+      residual_sd = sd(e),
+      skewness = mean(centered_e^3) /
+        residual_scale^3,
+      excess_kurtosis = mean(centered_e^4) /
+        residual_scale^4 - 3,
+      median_residual = median(e),
+      p01 = unname(quantile(e, 0.01)),
+      p05 = unname(quantile(e, 0.05)),
+      p95 = unname(quantile(e, 0.95)),
+      p99 = unname(quantile(e, 0.99)),
+      beyond_2sd = mean(abs(standardized_e) > 2),
+      beyond_3sd = mean(abs(standardized_e) > 3)
+    )
+  }
+)
+
+knitr::kable(
+  baseline_residual_diagnostics,
+  digits = 5
+)
+```
+
+## Observation-Level Diagnostic Inventory
+
+```{r baseline-observation-diagnostics}
+baseline_diagnostic_observations <- map_dfr(
+  diagnostic_model_names,
+  function(model_name) {
+
+    fitted_model <- baseline_nested_models[[model_name]]
+
+    tibble(
+      model = model_name,
+      game_id = nba_schedule_train$game_id,
+      season = nba_schedule_train$season,
+      game_date = nba_schedule_train$game_date,
+      fitted_margin = fitted(fitted_model),
+      residual = residuals(fitted_model),
+      standardized_residual = rstandard(fitted_model),
+      leverage = hatvalues(fitted_model),
+      cooks_distance = cooks.distance(fitted_model)
+    )
+  }
+)
+
+stopifnot(
+  nrow(baseline_diagnostic_observations) ==
+    length(diagnostic_model_names) *
+    nrow(nba_schedule_train)
+)
+```
+
+## Residual Distribution Profiles
+
+```{r baseline-residual-distribution-plots}
+ggplot(
+  baseline_diagnostic_observations,
+  aes(x = standardized_residual)
+) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 65,
+    fill = "#2166AC",
+    color = "white"
+  ) +
+  stat_function(
+    fun = dnorm,
+    color = "#D6604D",
+    linewidth = 0.9
+  ) +
+  facet_wrap(~ model, ncol = 2) +
+  labs(
+    title = "Standardized Regression Residuals",
+    subtitle = "Red curve represents the standard normal density",
+    x = "Standardized residual",
+    y = "Density"
+  )
+```
+
+## Normal Quantile Diagnostics
+
+```{r baseline-residual-qq-plots}
+ggplot(
+  baseline_diagnostic_observations,
+  aes(sample = standardized_residual)
+) +
+  stat_qq(
+    color = "#2166AC",
+    alpha = 0.4,
+    size = 0.8
+  ) +
+  stat_qq_line(
+    color = "#D6604D",
+    linewidth = 0.8
+  ) +
+  facet_wrap(~ model, ncol = 2) +
+  labs(
+    title = "Normal Q-Q Diagnostics",
+    x = "Theoretical normal quantile",
+    y = "Observed standardized residual"
+  )
+```
+
+## Residuals Versus Fitted Margins
+
+```{r baseline-residual-fitted-plots}
+ggplot(
+  baseline_diagnostic_observations,
+  aes(
+    x = fitted_margin,
+    y = residual
+  )
+) +
+  geom_point(
+    color = "#2166AC",
+    alpha = 0.07,
+    size = 0.7
+  ) +
+  geom_hline(
+    yintercept = 0,
+    color = "gray40",
+    linetype = "dashed"
+  ) +
+  geom_smooth(
+    method = "gam",
+    formula = y ~ s(x, bs = "cs"),
+    color = "#D6604D",
+    linewidth = 0.9
+  ) +
+  facet_wrap(~ model, ncol = 2) +
+  labs(
+    title = "Residuals Versus Fitted Point Margins",
+    x = "Fitted home-team margin",
+    y = "Residual"
+  )
+```
+
+## Scale-Location Diagnostics
+
+```{r baseline-scale-location-plots}
+baseline_diagnostic_observations |>
+  mutate(
+    scale_location =
+      sqrt(abs(standardized_residual))
+  ) |>
+  ggplot(
+    aes(
+      x = fitted_margin,
+      y = scale_location
+    )
+  ) +
+  geom_point(
+    color = "#2166AC",
+    alpha = 0.06,
+    size = 0.7
+  ) +
+  geom_smooth(
+    method = "gam",
+    formula = y ~ s(x, bs = "cs"),
+    color = "#D6604D",
+    linewidth = 0.9
+  ) +
+  facet_wrap(~ model, ncol = 2) +
+  labs(
+    title = "Scale-Location Diagnostics",
+    x = "Fitted home-team margin",
+    y = expression(sqrt(abs("Standardized residual")))
+  )
+```
+
+## Residual Variance by Fitted Margin
+
+```{r baseline-conditional-residual-variance}
+baseline_conditional_variance <-
+  baseline_diagnostic_observations |>
+  mutate(
+    margin_group = cut(
+      fitted_margin,
+      breaks = c(
+        -Inf, -10, -5, 0, 5, 10, Inf
+      ),
+      include.lowest = TRUE
+    )
+  ) |>
+  group_by(model, margin_group) |>
+  summarise(
+    observations = n(),
+    mean_fitted_margin = mean(fitted_margin),
+    mean_residual = mean(residual),
+    residual_sd = sd(residual),
+    MAE = mean(abs(residual)),
+    RMSE = sqrt(mean(residual^2)),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_conditional_variance,
+  digits = 4
+)
+
+ggplot(
+  baseline_conditional_variance,
+  aes(
+    x = mean_fitted_margin,
+    y = residual_sd,
+    color = model
+  )
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5) +
+  labs(
+    title = "Conditional Residual Dispersion",
+    x = "Mean fitted margin within interval",
+    y = "Residual standard deviation",
+    color = "Model"
+  )
+```
+
+## Heteroskedasticity Tests
+
+```{r baseline-heteroskedasticity-tests}
+baseline_heteroskedasticity_results <- map_dfr(
+  diagnostic_model_names,
+  function(model_name) {
+
+    fitted_model <- baseline_nested_models[[model_name]]
+
+    x <- model.matrix(fitted_model)
+    squared_residuals <- residuals(fitted_model)^2
+
+    auxiliary_fit <- lm.fit(
+      x = x,
+      y = squared_residuals
+    )
+
+    rss_aux <- sum(
+      auxiliary_fit$residuals^2
+    )
+
+    tss_aux <- sum(
+      (
+        squared_residuals -
+          mean(squared_residuals)
+      )^2
+    )
+
+    auxiliary_r2 <- 1 - rss_aux / tss_aux
+
+    lm_statistic <- nrow(x) * auxiliary_r2
+    test_df <- auxiliary_fit$rank - 1L
+
+    tibble(
+      model = model_name,
+      auxiliary_R_squared = auxiliary_r2,
+      statistic = lm_statistic,
+      degrees_freedom = test_df,
+      p_value = pchisq(
+        lm_statistic,
+        df = test_df,
+        lower.tail = FALSE
+      )
+    )
+  }
+)
+
+knitr::kable(
+  baseline_heteroskedasticity_results,
+  digits = 7
+)
+```
+
+## Influence and Leverage Diagnostics
+
+```{r baseline-influence-summary}
+baseline_influence_summary <- map_dfr(
+  diagnostic_model_names,
+  function(model_name) {
+
+    fitted_model <- baseline_nested_models[[model_name]]
+
+    n_observations <- nobs(fitted_model)
+    p_coefficients <- fitted_model$rank
+
+    leverage_values <- hatvalues(fitted_model)
+    cook_values <- cooks.distance(fitted_model)
+    standardized_e <- rstandard(fitted_model)
+
+    leverage_cutoff <-
+      2 * p_coefficients / n_observations
+
+    cook_cutoff <- 4 / n_observations
+
+    tibble(
+      model = model_name,
+      observations = n_observations,
+      coefficients = p_coefficients,
+      mean_leverage = mean(leverage_values),
+      maximum_leverage = max(leverage_values),
+      leverage_threshold = leverage_cutoff,
+      high_leverage = sum(
+        leverage_values > leverage_cutoff
+      ),
+      cooks_threshold = cook_cutoff,
+      above_cooks_threshold = sum(
+        cook_values > cook_cutoff
+      ),
+      maximum_cooks_distance = max(cook_values),
+      cooks_above_one = sum(cook_values > 1),
+      extreme_residuals = sum(
+        abs(standardized_e) > 3
+      )
+    )
+  }
+)
+
+knitr::kable(
+  baseline_influence_summary,
+  digits = 6
+)
+```
+
+## Most Influential Games
+
+```{r baseline-influential-game-inventory}
+baseline_influential_games <-
+  baseline_diagnostic_observations |>
+  group_by(model) |>
+  slice_max(
+    order_by = cooks_distance,
+    n = 10,
+    with_ties = FALSE
+  ) |>
+  ungroup() |>
+  left_join(
+    nba_schedule_train |>
+      select(
+        game_id,
+        team_name,
+        opponent_name,
+        point_margin,
+        rest_days,
+        opp_rest_days,
+        travel_distance_miles,
+        opp_travel_distance_miles
+      ),
+    by = "game_id"
+  )
+
+knitr::kable(
+  baseline_influential_games |>
+    filter(model %in% c("M4", "M6")) |>
+    select(
+      model,
+      season,
+      game_date,
+      team_name,
+      opponent_name,
+      point_margin,
+      fitted_margin,
+      standardized_residual,
+      leverage,
+      cooks_distance
+    ),
+  digits = 5
+)
+```
+
+## Influence Sensitivity Specifications
+
+```{r baseline-influence-sensitivity}
+influence_reference_models <- c(
+  "M4", "M5", "M6"
+)
+
+baseline_influence_sensitivity <- map_dfr(
+  influence_reference_models,
+  function(model_name) {
+
+    original_fit <- baseline_nested_models[[model_name]]
+
+    cook_values <- cooks.distance(original_fit)
+
+    n_observations <- nobs(original_fit)
+
+    exclusion_counts <- c(
+      Top_10 = 10L,
+      Top_0.5_percent = ceiling(0.005 * n_observations),
+      Top_1_percent = ceiling(0.01 * n_observations)
+    )
+
+    influence_order <- order(
+      cook_values,
+      decreasing = TRUE
+    )
+
+    imap_dfr(
+      exclusion_counts,
+      function(exclusion_count, specification_name) {
+
+        retained_index <- setdiff(
+          seq_len(n_observations),
+          influence_order[
+            seq_len(exclusion_count)
+          ]
+        )
+
+        sensitivity_data <- nba_schedule_train[
+          retained_index,
+          ,
+          drop = FALSE
+        ]
+
+        sensitivity_fit <- lm(
+          formula(original_fit),
+          data = sensitivity_data,
+          na.action = na.fail
+        )
+
+        stopifnot(
+          sensitivity_fit$rank == original_fit$rank
+        )
+
+        sensitivity_covariance <- calendar_hac_vcov(
+          fitted_model = sensitivity_fit,
+          dates = sensitivity_data$game_date,
+          seasons = sensitivity_data$season,
+          lag_days = 14L
+        )
+
+        sensitivity_contrasts <-
+          recovery_contrast_specifications[
+            c(
+              "Home_B2B",
+              "Away_B2B",
+              "Rest_advantage_switch"
+            )
+          ]
+
+        imap_dfr(
+          sensitivity_contrasts,
+          function(weights, contrast_name) {
+
+            original_estimate <- sum(
+              coef(original_fit)[names(weights)] *
+                weights
+            )
+
+            calculate_linear_contrast(
+              sensitivity_fit,
+              sensitivity_covariance,
+              weights
+            ) |>
+              mutate(
+                model = model_name,
+                specification = specification_name,
+                contrast = contrast_name,
+                excluded_games = exclusion_count,
+                retained_games = nobs(sensitivity_fit),
+                original_estimate = original_estimate,
+                estimate_change =
+                  estimate - original_estimate,
+                .before = 1
+              )
+          }
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  baseline_influence_sensitivity,
+  digits = 5
+)
+```
+
+## Influence Sensitivity Plot
+
+```{r baseline-influence-sensitivity-plot}
+baseline_influence_plot_data <- bind_rows(
+  practical_recovery_results |>
+    filter(
+      contrast %in% c(
+        "Home_B2B",
+        "Away_B2B",
+        "Rest_advantage_switch"
+      )
+    ) |>
+    mutate(
+      specification = "Full sample"
+    ) |>
+    select(
+      model,
+      specification,
+      contrast,
+      estimate,
+      conf_low,
+      conf_high
+    ),
+
+  baseline_influence_sensitivity |>
+    select(
+      model,
+      specification,
+      contrast,
+      estimate,
+      conf_low,
+      conf_high
+    )
+) |>
+  mutate(
+    specification = factor(
+      specification,
+      levels = c(
+        "Full sample",
+        "Top_10",
+        "Top_0.5_percent",
+        "Top_1_percent"
+      )
+    )
+  )
+
+ggplot(
+  baseline_influence_plot_data,
+  aes(
+    x = specification,
+    y = estimate,
+    color = model
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_pointrange(
+    aes(
+      ymin = conf_low,
+      ymax = conf_high
+    ),
+    position = position_dodge(width = 0.5)
+  ) +
+  facet_wrap(
+    ~ contrast,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  labs(
+    title = "Recovery Coefficient Influence Sensitivity",
+    subtitle = "Progressive exclusion of high Cook's-distance observations",
+    x = "Influence exclusion specification",
+    y = "Estimated change in home margin",
+    color = "Model"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 20,
+      hjust = 1
+    )
+  )
+```
+
+## Calendar-Day Residual Dependence
+
+```{r baseline-calendar-residual-dependence}
+baseline_daily_residuals <-
+  baseline_diagnostic_observations |>
+  group_by(model, season, game_date) |>
+  summarise(
+    games = n(),
+    mean_residual = mean(residual),
+    .groups = "drop"
+  )
+
+baseline_residual_dependence <- map_dfr(
+  diagnostic_model_names,
+  function(model_name) {
+
+    daily_data <- baseline_daily_residuals |>
+      filter(model == model_name) |>
+      group_by(season) |>
+      mutate(
+        centered_residual =
+          mean_residual - mean(mean_residual)
+      ) |>
+      ungroup() |>
+      select(
+        season,
+        game_date,
+        centered_residual
+      )
+
+    map_dfr(
+      1:28,
+      function(lag_value) {
+
+        lagged_data <- daily_data |>
+          transmute(
+            season,
+            game_date = game_date + lag_value,
+            lagged_residual = centered_residual
+          )
+
+        paired_data <- inner_join(
+          daily_data,
+          lagged_data,
+          by = c("season", "game_date")
+        )
+
+        tibble(
+          model = model_name,
+          lag_days = lag_value,
+          matched_dates = nrow(paired_data),
+          residual_correlation = cor(
+            paired_data$centered_residual,
+            paired_data$lagged_residual
+          )
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  baseline_residual_dependence |>
+    filter(
+      lag_days %in% c(1, 2, 3, 7, 14, 21, 28)
+    ),
+  digits = 5
+)
+
+ggplot(
+  baseline_residual_dependence,
+  aes(
+    x = lag_days,
+    y = residual_correlation
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "gray40",
+    linetype = "dashed"
+  ) +
+  geom_segment(
+    aes(
+      xend = lag_days,
+      y = 0,
+      yend = residual_correlation
+    ),
+    color = "#2166AC"
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 1.5
+  ) +
+  facet_wrap(~ model, ncol = 2) +
+  scale_x_continuous(
+    breaks = c(1, 7, 14, 21, 28)
+  ) +
+  labs(
+    title = "Calendar-Day Residual Dependence",
+    subtitle = "Within-season matched calendar-date correlations",
+    x = "Calendar lag in days",
+    y = "Residual correlation"
+  )
+```
+
+## Extreme Clock-Change Inventory
+
+```{r baseline-extreme-clock-change-inventory}
+baseline_opponent_timezone_metadata <- nba_team_games |>
+  transmute(
+    game_id,
+    opponent_id = team_id,
+    opp_previous_timezone = previous_timezone,
+    opp_timezone = timezone
+  )
+
+stopifnot(
+  !anyDuplicated(
+    baseline_opponent_timezone_metadata[
+      c("game_id", "opponent_id")
+    ]
+  )
+)
+
+baseline_extreme_clock_changes <-
+  nba_schedule_train |>
+  filter(
+    clock_delay_hours > 3 |
+      opp_clock_delay_hours > 3 |
+      clock_advance_hours > 3 |
+      opp_clock_advance_hours > 3
+  ) |>
+  select(
+    game_id,
+    season,
+    game_date,
+    team_name,
+    opponent_name,
+    opponent_id,
+    physical_venue_id,
+    canonical_venue_name,
+    previous_timezone,
+    timezone,
+    clock_advance_hours,
+    clock_delay_hours,
+    opp_clock_advance_hours,
+    opp_clock_delay_hours,
+    travel_distance_miles,
+    opp_travel_distance_miles
+  ) |>
+  left_join(
+    baseline_opponent_timezone_metadata,
+    by = c("game_id", "opponent_id"),
+    relationship = "many-to-one"
+  ) |>
+  select(
+    -opponent_id
+  ) |>
+  arrange(
+    season,
+    game_date
+  )
+
+knitr::kable(
+  baseline_extreme_clock_changes,
+  digits = 3
+)
+```
+
+## Practical Equivalence Specifications
+
+```{r baseline-equivalence-specifications}
+equivalence_bounds <- c(
+  0.5,
+  1.0
+)
+
+equivalence_contrasts <- c(
+  "Home_two_days",
+  "Away_two_days",
+  "Home_three_plus_days",
+  "Away_three_plus_days",
+  "Both_B2B"
+)
+
+equivalence_candidates <-
+  practical_recovery_results |>
+  filter(
+    contrast %in% equivalence_contrasts
+  )
+```
+
+## Two One-Sided Equivalence Tests
+
+```{r baseline-practical-equivalence-tests}
+baseline_equivalence_results <-
+  equivalence_candidates |>
+  tidyr::crossing(
+    equivalence_bound = equivalence_bounds
+  ) |>
+  mutate(
+    lower_null = -equivalence_bound,
+    upper_null = equivalence_bound,
+
+    lower_z =
+      (estimate - lower_null) / std_error,
+
+    upper_z =
+      (estimate - upper_null) / std_error,
+
+    lower_p = pnorm(
+      lower_z,
+      lower.tail = FALSE
+    ),
+
+    upper_p = pnorm(
+      upper_z
+    ),
+
+    equivalence_p = pmax(
+      lower_p,
+      upper_p
+    ),
+
+    conf90_low =
+      estimate - qnorm(0.95) * std_error,
+
+    conf90_high =
+      estimate + qnorm(0.95) * std_error,
+
+    equivalent_unadjusted =
+      equivalence_p < 0.05
+  ) |>
+  group_by(model, equivalence_bound) |>
+  mutate(
+    adjusted_equivalence_p = p.adjust(
+      equivalence_p,
+      method = "holm"
+    ),
+
+    equivalent_adjusted =
+      adjusted_equivalence_p < 0.05
+  ) |>
+  ungroup()
+
+knitr::kable(
+  baseline_equivalence_results |>
+    select(
+      model,
+      contrast,
+      equivalence_bound,
+      estimate,
+      conf90_low,
+      conf90_high,
+      equivalence_p,
+      adjusted_equivalence_p,
+      equivalent_adjusted
+    ),
+  digits = 5
+)
+```
+
+## Practical Equivalence Profiles
+
+```{r baseline-equivalence-profile-plot}
+baseline_equivalence_results |>
+  filter(equivalence_bound == 1) |>
+  ggplot(
+    aes(
+      x = estimate,
+      y = contrast,
+      color = model
+    )
+  ) +
+  annotate(
+    "rect",
+    xmin = -1,
+    xmax = 1,
+    ymin = -Inf,
+    ymax = Inf,
+    fill = "#43936C",
+    alpha = 0.10
+  ) +
+  geom_vline(
+    xintercept = c(-1, 1),
+    color = "#43936C",
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "gray40"
+  ) +
+  geom_pointrange(
+    aes(
+      xmin = conf90_low,
+      xmax = conf90_high
+    ),
+    position = position_dodge(width = 0.55),
+    orientation = "y"
+  ) +
+  labs(
+    title = "Practical Equivalence of Recovery Contrasts",
+    subtitle = "Pointwise 90% HAC intervals; equivalence bounds of ±1 point",
+    x = "Estimated change in home-team margin",
+    y = NULL,
+    color = "Model"
+  )
+```
+
+# Preliminary Predictive Evaluation
+
+## Validation Dataset Construction
+
+```{r baseline-predictive-validation-dataset}
+nba_predictive_validation_raw <- nba_team_games |>
+  filter(
+    season %in% c(2021, 2022),
+    season_type == 2,
+    game_location == "Home",
+    as.character(game_id) != "271219001"
+  )
+
+stopifnot(
+  nrow(nba_predictive_validation_raw) == 2310,
+  !anyDuplicated(nba_predictive_validation_raw$game_id)
+)
+
+nba_predictive_validation <- nba_predictive_validation_raw |>
+  mutate(
+    home_rest_category = case_when(
+      rest_days == 0 ~ "0 days",
+      rest_days == 1 ~ "1 day",
+      rest_days == 2 ~ "2 days",
+      rest_days >= 3 ~ "3+ days",
+      TRUE ~ NA_character_
+    ),
+
+    away_rest_category = case_when(
+      opp_rest_days == 0 ~ "0 days",
+      opp_rest_days == 1 ~ "1 day",
+      opp_rest_days == 2 ~ "2 days",
+      opp_rest_days >= 3 ~ "3+ days",
+      TRUE ~ NA_character_
+    ),
+
+    home_rest_category = factor(
+      home_rest_category,
+      levels = levels(
+        nba_schedule_train$home_rest_category
+      )
+    ),
+
+    away_rest_category = factor(
+      away_rest_category,
+      levels = levels(
+        nba_schedule_train$away_rest_category
+      )
+    ),
+
+    travel_distance_1000mi =
+      travel_distance_miles / 1000,
+
+    opp_travel_distance_1000mi =
+      opp_travel_distance_miles / 1000,
+
+    opp_distance_from_home_1000mi =
+      opp_distance_from_home_miles / 1000,
+
+    travel_fatigue_hl2_1000mi =
+      travel_fatigue_hl2 / 1000,
+
+    opp_travel_fatigue_hl2_1000mi =
+      opp_travel_fatigue_hl2 / 1000,
+
+    expected_player_minutes_7d_10 =
+      team_expected_player_minutes_7d / 10,
+
+    opp_expected_player_minutes_7d_10 =
+      opp_team_expected_player_minutes_7d / 10
+  )
+```
+
+## Forecast Model Specifications
+
+```{r baseline-predictive-specifications}
+baseline_predictive_mapping <- c(
+  P0 = "M0",
+  P1 = "M3",
+  P2 = "M4",
+  P3 = "M5",
+  P4 = "M6"
+)
+
+baseline_predictive_labels <- c(
+  P0 = "Historical home advantage",
+  P1 = "Historical team quality",
+  P2 = "Recovery and congestion",
+  P3 = "Comprehensive scheduling",
+  P4 = "Scheduling and player workload"
+)
+
+baseline_predictive_specifications <- map(
+  baseline_predictive_mapping,
+  function(model_name) {
+
+    setdiff(
+      attr(
+        terms(baseline_nested_models[[model_name]]),
+        "term.labels"
+      ),
+      "season_factor"
+    )
+  }
+)
+
+baseline_predictive_specification_table <- imap_dfr(
+  baseline_predictive_specifications,
+  function(predictors, model_name) {
+
+    tibble(
+      model = model_name,
+      description = unname(
+        baseline_predictive_labels[model_name]
+      ),
+      predictors = length(predictors),
+      includes_season = any(
+        grepl("season_factor", predictors)
+      )
+    )
+  }
+)
+
+knitr::kable(
+  baseline_predictive_specification_table
+)
+```
+
+## Common Validation Sample
+
+```{r baseline-predictive-common-sample}
+baseline_predictive_required_variables <- unique(
+  c(
+    "point_margin",
+    unlist(
+      baseline_predictive_specifications,
+      use.names = FALSE
+    )
+  )
+)
+
+stopifnot(
+  all(
+    baseline_predictive_required_variables %in%
+      names(nba_predictive_validation)
+  )
+)
+
+baseline_predictive_complete_index <- complete.cases(
+  nba_predictive_validation[
+    baseline_predictive_required_variables
+  ]
+)
+
+baseline_predictive_numeric_variables <-
+  baseline_predictive_required_variables[
+    vapply(
+      nba_predictive_validation[
+        baseline_predictive_required_variables
+      ],
+      is.numeric,
+      logical(1)
+    )
+  ]
+
+baseline_predictive_finite_index <- Reduce(
+  `&`,
+  lapply(
+    nba_predictive_validation[
+      baseline_predictive_numeric_variables
+    ],
+    is.finite
+  )
+)
+
+nba_predictive_validation_common <-
+  nba_predictive_validation[
+    baseline_predictive_complete_index &
+      baseline_predictive_finite_index,
+    ,
+    drop = FALSE
+  ]
+
+baseline_predictive_coverage <- tibble(
+  original_games = nrow(
+    nba_predictive_validation_raw
+  ),
+  eligible_games = nrow(
+    nba_predictive_validation_common
+  ),
+  excluded_games =
+    original_games - eligible_games,
+  coverage =
+    eligible_games / original_games
+)
+
+knitr::kable(
+  baseline_predictive_coverage,
+  digits = 4
+)
+```
+
+## Validation Coverage by Season
+
+```{r baseline-predictive-season-coverage}
+baseline_predictive_season_coverage <-
+  nba_predictive_validation_raw |>
+  dplyr::count(
+    season,
+    name = "original_games"
+  ) |>
+  left_join(
+    nba_predictive_validation_common |>
+      dplyr::count(
+        season,
+        name = "eligible_games"
+      ),
+    by = "season"
+  ) |>
+  mutate(
+    eligible_games = coalesce(
+      eligible_games, 0L
+    ),
+    excluded_games =
+      original_games - eligible_games,
+    coverage =
+      eligible_games / original_games
+  )
+
+knitr::kable(
+  baseline_predictive_season_coverage,
+  digits = 4
+)
+```
+
+## Forecast Model Estimation
+
+```{r baseline-predictive-model-estimation}
+baseline_predictive_models <- map(
+  baseline_predictive_specifications,
+  function(predictors) {
+
+    model_formula <- if (
+      length(predictors) == 0
+    ) {
+
+      point_margin ~ 1
+
+    } else {
+
+      reformulate(
+        termlabels = predictors,
+        response = "point_margin"
+      )
+    }
+
+    lm(
+      formula = model_formula,
+      data = nba_schedule_train,
+      na.action = na.fail
+    )
+  }
+)
+
+baseline_predictive_model_summary <- imap_dfr(
+  baseline_predictive_models,
+  function(fitted_model, model_name) {
+
+    tibble(
+      model = model_name,
+      training_games = nobs(fitted_model),
+      coefficients = fitted_model$rank,
+      R_squared = summary(fitted_model)$r.squared,
+      residual_scale = summary(fitted_model)$sigma,
+      full_rank =
+        fitted_model$rank ==
+        length(coef(fitted_model))
+    )
+  }
+)
+
+knitr::kable(
+  baseline_predictive_model_summary,
+  digits = 5
+)
+```
+
+## Predictive Dataset Validation
+
+```{r baseline-predictive-structural-validation}
+baseline_predictive_validation_checks <- tibble(
+  check = c(
+    "Unique validation games",
+    "Validation seasons only",
+    "Training seasons only",
+    "Chronological separation",
+    "No training-validation game overlap",
+    "No test observations",
+    "Common training sample",
+    "All forecast models full rank",
+    "No future season coefficients",
+    "Complete validation predictors"
+  ),
+
+  passed = c(
+    !anyDuplicated(
+      nba_predictive_validation_common$game_id
+    ),
+
+    all(
+      nba_predictive_validation_common$season %in%
+        c(2021, 2022)
+    ),
+
+    all(
+      nba_schedule_train$season %in%
+        2006:2020
+    ),
+
+    max(nba_schedule_train$game_date) <
+      min(nba_predictive_validation_common$game_date),
+
+    length(intersect(
+      nba_schedule_train$game_id,
+      nba_predictive_validation_common$game_id
+    )) == 0,
+
+    all(
+      nba_predictive_validation_common$season < 2023
+    ),
+
+    all(
+      baseline_predictive_model_summary$training_games ==
+        nrow(nba_schedule_train)
+    ),
+
+    all(
+      baseline_predictive_model_summary$full_rank
+    ),
+
+    !any(
+      baseline_predictive_specification_table$includes_season
+    ),
+
+    all(
+      complete.cases(
+        nba_predictive_validation_common[
+          baseline_predictive_required_variables
+        ]
+      )
+    )
+  )
+)
+
+knitr::kable(
+  baseline_predictive_validation_checks
+)
+
+stopifnot(
+  all(
+    baseline_predictive_validation_checks$passed
+  )
+)
+```
+
+## Out-of-Sample Margin Predictions
+
+```{r baseline-predictive-margin-forecasts}
+baseline_validation_predictions <- imap_dfr(
+  baseline_predictive_models,
+  function(fitted_model, model_name) {
+
+    predicted_margin <- as.numeric(
+      predict(
+        fitted_model,
+        newdata = nba_predictive_validation_common
+      )
+    )
+
+    nba_predictive_validation_common |>
+      transmute(
+        model = model_name,
+        game_id,
+        season,
+        game_date,
+        team_id,
+        opponent_id,
+        actual_margin = point_margin,
+        predicted_margin = predicted_margin,
+        error = actual_margin - predicted_margin,
+        absolute_error = abs(error),
+        squared_error = error^2
+      )
+  }
+)
+
+stopifnot(
+  nrow(baseline_validation_predictions) ==
+    length(baseline_predictive_models) *
+    nrow(nba_predictive_validation_common),
+
+  all(is.finite(
+    baseline_validation_predictions$predicted_margin
+  )),
+
+  !anyDuplicated(
+    baseline_validation_predictions[
+      c("model", "game_id")
+    ]
+  )
+)
+```
+
+## Validation Forecast Performance
+
+```{r baseline-predictive-performance}
+baseline_validation_performance <-
+  baseline_validation_predictions |>
+  group_by(model) |>
+  summarise(
+    games = n(),
+    mean_error = mean(error),
+    MAE = mean(absolute_error),
+    RMSE = sqrt(mean(squared_error)),
+
+    R_squared =
+      1 - sum(squared_error) /
+      sum(
+        (actual_margin - mean(actual_margin))^2
+      ),
+
+    directional_accuracy = mean(
+      if_else(
+        predicted_margin == 0,
+        0.5,
+        as.numeric(
+          sign(predicted_margin) ==
+            sign(actual_margin)
+        )
+      )
+    ),
+
+    .groups = "drop"
+  ) |>
+  arrange(model)
+
+knitr::kable(
+  baseline_validation_performance,
+  digits = 5
+)
+```
+
+## Incremental Predictive Performance
+
+```{r baseline-incremental-predictive-performance}
+baseline_quality_validation_reference <-
+  baseline_validation_performance |>
+  filter(model == "P1")
+
+baseline_validation_incremental <-
+  baseline_validation_performance |>
+  filter(
+    model %in% c("P2", "P3", "P4")
+  ) |>
+  mutate(
+    MAE_reduction =
+      baseline_quality_validation_reference$MAE -
+      MAE,
+
+    RMSE_reduction =
+      baseline_quality_validation_reference$RMSE -
+      RMSE,
+
+    relative_RMSE_reduction =
+      RMSE_reduction /
+      baseline_quality_validation_reference$RMSE,
+
+    delta_R_squared =
+      R_squared -
+      baseline_quality_validation_reference$R_squared,
+
+    accuracy_change_pp =
+      100 * (
+        directional_accuracy -
+          baseline_quality_validation_reference$directional_accuracy
+      )
+  )
+
+knitr::kable(
+  baseline_validation_incremental,
+  digits = 6
+)
+```
+
+## Validation Performance by Season
+
+```{r baseline-predictive-performance-by-season}
+baseline_validation_season_performance <-
+  baseline_validation_predictions |>
+  group_by(season, model) |>
+  summarise(
+    games = n(),
+    mean_error = mean(error),
+    MAE = mean(absolute_error),
+    RMSE = sqrt(mean(squared_error)),
+
+    R_squared =
+      1 - sum(squared_error) /
+      sum(
+        (actual_margin - mean(actual_margin))^2
+      ),
+
+    directional_accuracy = mean(
+      if_else(
+        predicted_margin == 0,
+        0.5,
+        as.numeric(
+          sign(predicted_margin) ==
+            sign(actual_margin)
+        )
+      )
+    ),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_validation_season_performance,
+  digits = 5
+)
+```
+
+## Out-of-Sample Model Comparison
+
+```{r baseline-validation-performance-plot}
+baseline_validation_performance |>
+  select(
+    model,
+    MAE,
+    RMSE,
+    R_squared,
+    directional_accuracy
+  ) |>
+  pivot_longer(
+    cols = -model,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  ggplot(
+    aes(
+      x = model,
+      y = value
+    )
+  ) +
+  geom_line(
+    aes(group = 1),
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 3
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  labs(
+    title = "Out-of-Sample Baseline Model Performance",
+    subtitle = "Common validation sample; 2021–2022 seasons",
+    x = "Forecast specification",
+    y = NULL
+  )
+```
+
+## Incremental Scheduling Forecast Improvements
+
+```{r baseline-validation-incremental-plot}
+baseline_validation_incremental |>
+  select(
+    model,
+    MAE_reduction,
+    RMSE_reduction
+  ) |>
+  pivot_longer(
+    cols = -model,
+    names_to = "metric",
+    values_to = "reduction"
+  ) |>
+  ggplot(
+    aes(
+      x = model,
+      y = reduction,
+      fill = metric
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    color = "gray40",
+    linetype = "dashed"
+  ) +
+  geom_col(
+    position = position_dodge(width = 0.75),
+    width = 0.65
+  ) +
+  scale_fill_manual(
+    values = c(
+      MAE_reduction = "#2166AC",
+      RMSE_reduction = "#43936C"
+    )
+  ) +
+  labs(
+    title = "Incremental Scheduling Forecast Improvement",
+    subtitle = "Relative to historical team-quality model P1",
+    x = "Forecast specification",
+    y = "Reduction in prediction error",
+    fill = "Metric"
+  )
+```
+
+
+## Paired Forecast Loss Construction
+
+```{r baseline-paired-forecast-losses}
+baseline_paired_predictions <-
+  baseline_validation_predictions |>
+  select(
+    model,
+    game_id,
+    season,
+    game_date,
+    actual_margin,
+    predicted_margin
+  ) |>
+  pivot_wider(
+    names_from = model,
+    values_from = predicted_margin
+  ) |>
+  arrange(
+    season,
+    game_date,
+    game_id
+  )
+
+stopifnot(
+  nrow(baseline_paired_predictions) ==
+    nrow(nba_predictive_validation_common),
+
+  !anyDuplicated(
+    baseline_paired_predictions$game_id
+  ),
+
+  all(
+    complete.cases(
+      baseline_paired_predictions
+    )
+  )
+)
+
+baseline_predictive_comparisons <- tibble(
+  reduced = c(
+    "P1", "P1", "P1", "P2", "P3"
+  ),
+  full = c(
+    "P2", "P3", "P4", "P3", "P4"
+  ),
+  comparison = c(
+    "P1 vs P2",
+    "P1 vs P3",
+    "P1 vs P4",
+    "P2 vs P3",
+    "P3 vs P4"
+  )
+)
+
+baseline_classification_loss <- function(
+    actual,
+    predicted
+) {
+
+  ifelse(
+    predicted == 0,
+    0.5,
+    as.numeric(
+      sign(actual) != sign(predicted)
+    )
+  )
+}
+
+baseline_paired_losses <- pmap_dfr(
+  baseline_predictive_comparisons,
+  function(reduced, full, comparison) {
+
+    actual <-
+      baseline_paired_predictions$actual_margin
+
+    reduced_prediction <-
+      baseline_paired_predictions[[reduced]]
+
+    full_prediction <-
+      baseline_paired_predictions[[full]]
+
+    reduced_error <-
+      actual - reduced_prediction
+
+    full_error <-
+      actual - full_prediction
+
+    baseline_paired_predictions |>
+      transmute(
+        comparison = comparison,
+        reduced = reduced,
+        full = full,
+        game_id,
+        season,
+        game_date,
+
+        reduced_squared_error =
+          reduced_error^2,
+
+        full_squared_error =
+          full_error^2,
+
+        squared_loss_difference =
+          reduced_squared_error -
+          full_squared_error,
+
+        absolute_loss_difference =
+          abs(reduced_error) -
+          abs(full_error),
+
+        classification_loss_difference =
+          baseline_classification_loss(
+            actual,
+            reduced_prediction
+          ) -
+          baseline_classification_loss(
+            actual,
+            full_prediction
+          )
+      )
+  }
+)
+
+baseline_paired_loss_summary <-
+  baseline_paired_losses |>
+  group_by(
+    comparison,
+    reduced,
+    full
+  ) |>
+  summarise(
+    games = n(),
+
+    mean_squared_loss_difference =
+      mean(squared_loss_difference),
+
+    mean_absolute_loss_difference =
+      mean(absolute_loss_difference),
+
+    accuracy_change_pp =
+      100 * mean(
+        classification_loss_difference
+      ),
+
+    rmse_reduction =
+      sqrt(mean(reduced_squared_error)) -
+      sqrt(mean(full_squared_error)),
+
+    proportion_squared_loss_improved =
+      mean(squared_loss_difference > 0),
+
+    proportion_squared_loss_worsened =
+      mean(squared_loss_difference < 0),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_paired_loss_summary,
+  digits = 5
+)
+```
+
+## Paired Classification Outcomes
+
+```{r baseline-paired-classification-outcomes}
+baseline_classification_comparison <-
+  baseline_paired_losses |>
+  group_by(comparison) |>
+  summarise(
+    games = n(),
+
+    full_model_improved = sum(
+      classification_loss_difference > 0
+    ),
+
+    full_model_worsened = sum(
+      classification_loss_difference < 0
+    ),
+
+    unchanged = sum(
+      classification_loss_difference == 0
+    ),
+
+    net_correct_predictions = sum(
+      classification_loss_difference
+    ),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_classification_comparison
+)
+```
+
+## Calendar-Day Loss Aggregation
+
+```{r baseline-calendar-loss-aggregation}
+baseline_daily_paired_losses <-
+  baseline_paired_losses |>
+  group_by(
+    comparison,
+    season,
+    game_date
+  ) |>
+  summarise(
+    games = n(),
+
+    reduced_squared_error =
+      sum(reduced_squared_error),
+
+    full_squared_error =
+      sum(full_squared_error),
+
+    squared_loss_difference =
+      sum(squared_loss_difference),
+
+    absolute_loss_difference =
+      sum(absolute_loss_difference),
+
+    classification_loss_difference =
+      sum(classification_loss_difference),
+
+    .groups = "drop"
+  ) |>
+  group_by(
+    comparison,
+    season
+  ) |>
+  tidyr::complete(
+    game_date = seq.Date(
+      min(game_date),
+      max(game_date),
+      by = "day"
+    ),
+
+    fill = list(
+      games = 0,
+      reduced_squared_error = 0,
+      full_squared_error = 0,
+      squared_loss_difference = 0,
+      absolute_loss_difference = 0,
+      classification_loss_difference = 0
+    )
+  ) |>
+  ungroup() |>
+  arrange(
+    comparison,
+    season,
+    game_date
+  )
+
+baseline_calendar_loss_inventory <-
+  baseline_daily_paired_losses |>
+  group_by(
+    comparison,
+    season
+  ) |>
+  summarise(
+    calendar_days = n(),
+    active_game_days = sum(games > 0),
+    inactive_days = sum(games == 0),
+    games = sum(games),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_calendar_loss_inventory
+)
+
+stopifnot(
+  all(
+    baseline_calendar_loss_inventory |>
+      group_by(comparison) |>
+      summarise(
+        games = sum(games),
+        .groups = "drop"
+      ) |>
+      pull(games) ==
+      nrow(nba_predictive_validation_common)
+  )
+)
+```
+
+## Calendar Moving-Block Bootstrap
+
+```{r baseline-calendar-block-bootstrap-function}
+calendar_block_bootstrap_indices <- function(
+    n_days,
+    block_length,
+    repetitions
+) {
+
+  stopifnot(
+    n_days >= block_length,
+    block_length >= 1,
+    repetitions >= 1
+  )
+
+  blocks_required <- ceiling(
+    n_days / block_length
+  )
+
+  replicate(
+    repetitions,
+    {
+
+      starts <- sample.int(
+        n_days - block_length + 1L,
+        size = blocks_required,
+        replace = TRUE
+      )
+
+      sampled_indices <- unlist(
+        lapply(
+          starts,
+          function(start) {
+
+            seq.int(
+              from = start,
+              length.out = block_length
+            )
+          }
+        ),
+        use.names = FALSE
+      )
+
+      sampled_indices[
+        seq_len(n_days)
+      ]
+    }
+  )
+}
+
+baseline_bootstrap_block_lengths <- c(
+  7L,
+  14L,
+  28L
+)
+
+baseline_bootstrap_repetitions <- 4999L
+
+baseline_bootstrap_calendar_reference <-
+  baseline_daily_paired_losses |>
+  filter(
+    comparison ==
+      baseline_predictive_comparisons$comparison[1]
+  ) |>
+  arrange(
+    season,
+    game_date
+  )
+
+baseline_bootstrap_season_lengths <-
+  baseline_bootstrap_calendar_reference |>
+  dplyr::count(
+    season,
+    name = "calendar_days"
+  )
+```
+
+## Shared Bootstrap Resampling Designs
+
+```{r baseline-bootstrap-resampling-designs}
+set.seed(53410)
+
+baseline_bootstrap_designs <- map(
+  baseline_bootstrap_block_lengths,
+  function(block_length) {
+
+    designs <- map(
+      baseline_bootstrap_season_lengths$calendar_days,
+      function(n_days) {
+
+        calendar_block_bootstrap_indices(
+          n_days = n_days,
+          block_length = block_length,
+          repetitions =
+            baseline_bootstrap_repetitions
+        )
+      }
+    )
+
+    names(designs) <- as.character(
+      baseline_bootstrap_season_lengths$season
+    )
+
+    designs
+  }
+)
+
+names(baseline_bootstrap_designs) <-
+  as.character(
+    baseline_bootstrap_block_lengths
+  )
+```
+
+## Bootstrap Forecast Loss Evaluation
+
+```{r baseline-bootstrap-paired-loss-evaluation}
+baseline_bootstrap_loss_columns <- c(
+  "games",
+  "reduced_squared_error",
+  "full_squared_error",
+  "squared_loss_difference",
+  "absolute_loss_difference",
+  "classification_loss_difference"
+)
+
+baseline_predictive_bootstrap_draws <- map_dfr(
+  baseline_predictive_comparisons$comparison,
+  function(comparison_name) {
+
+    comparison_data <-
+      baseline_daily_paired_losses |>
+      filter(
+        comparison == comparison_name
+      ) |>
+      arrange(
+        season,
+        game_date
+      )
+
+    season_data <- split(
+      comparison_data,
+      comparison_data$season
+    )
+
+    map_dfr(
+      baseline_bootstrap_block_lengths,
+      function(block_length) {
+
+        block_design <-
+          baseline_bootstrap_designs[[as.character(block_length)]]
+
+        bootstrap_totals <- matrix(
+          0,
+          nrow = baseline_bootstrap_repetitions,
+          ncol = length(
+            baseline_bootstrap_loss_columns
+          ),
+          dimnames = list(
+            NULL,
+            baseline_bootstrap_loss_columns
+          )
+        )
+
+        for (season_name in names(season_data)) {
+
+          daily_matrix <-
+            season_data[[season_name]] |>
+            select(
+              all_of(
+                baseline_bootstrap_loss_columns
+              )
+            ) |>
+            as.matrix()
+
+          sampled_indices <-
+            block_design[[season_name]]
+
+          stopifnot(
+            nrow(daily_matrix) ==
+              nrow(sampled_indices)
+          )
+
+          for (
+            column_index in
+            seq_along(
+              baseline_bootstrap_loss_columns
+            )
+          ) {
+
+            sampled_values <- matrix(
+              daily_matrix[
+                as.vector(sampled_indices),
+                column_index
+              ],
+
+              nrow = nrow(sampled_indices),
+              ncol = ncol(sampled_indices)
+            )
+
+            bootstrap_totals[, column_index] <-
+              bootstrap_totals[, column_index] +
+              colSums(sampled_values)
+          }
+        }
+
+        stopifnot(
+          all(
+            bootstrap_totals[, "games"] > 0
+          )
+        )
+
+        as_tibble(bootstrap_totals) |>
+          transmute(
+            comparison = comparison_name,
+            block_days = block_length,
+            repetition = row_number(),
+            bootstrap_games = games,
+
+            MSE_reduction =
+              squared_loss_difference /
+              games,
+
+            MAE_reduction =
+              absolute_loss_difference /
+              games,
+
+            RMSE_reduction =
+              sqrt(
+                reduced_squared_error /
+                  games
+              ) -
+              sqrt(
+                full_squared_error /
+                  games
+              ),
+
+            accuracy_change_pp =
+              100 *
+              classification_loss_difference /
+              games
+          )
+      }
+    )
+  }
+)
+```
+
+## Observed Predictive Loss Contrasts
+
+```{r baseline-bootstrap-observed-contrasts}
+baseline_observed_predictive_contrasts <-
+  baseline_paired_loss_summary |>
+  transmute(
+    comparison,
+
+    MSE_reduction =
+      mean_squared_loss_difference,
+
+    MAE_reduction =
+      mean_absolute_loss_difference,
+
+    RMSE_reduction =
+      rmse_reduction,
+
+    accuracy_change_pp
+  ) |>
+  pivot_longer(
+    cols = -comparison,
+    names_to = "metric",
+    values_to = "observed_effect"
+  )
+```
+
+## Bootstrap Confidence Intervals and Tests
+
+```{r baseline-bootstrap-predictive-inference}
+baseline_predictive_bootstrap_results <-
+  baseline_predictive_bootstrap_draws |>
+  pivot_longer(
+    cols = c(
+      MSE_reduction,
+      MAE_reduction,
+      RMSE_reduction,
+      accuracy_change_pp
+    ),
+    names_to = "metric",
+    values_to = "bootstrap_effect"
+  ) |>
+  left_join(
+    baseline_observed_predictive_contrasts,
+    by = c(
+      "comparison",
+      "metric"
+    )
+  ) |>
+  group_by(
+    comparison,
+    block_days,
+    metric
+  ) |>
+  summarise(
+    repetitions = n(),
+
+    estimate = first(
+      observed_effect
+    ),
+
+    bootstrap_mean = mean(
+      bootstrap_effect
+    ),
+
+    bootstrap_bias =
+      bootstrap_mean - estimate,
+
+    bootstrap_se = sd(
+      bootstrap_effect
+    ),
+
+    conf_low = unname(
+      quantile(
+        bootstrap_effect,
+        0.025
+      )
+    ),
+
+    conf_high = unname(
+      quantile(
+        bootstrap_effect,
+        0.975
+      )
+    ),
+
+    centered_p = (
+      1 + sum(
+        bootstrap_effect -
+          bootstrap_mean >= estimate
+      )
+    ) / (repetitions + 1),
+
+    .groups = "drop"
+  ) |>
+  group_by(
+    block_days,
+    metric
+  ) |>
+  mutate(
+    adjusted_p = p.adjust(
+      centered_p,
+      method = "holm"
+    ),
+
+    reject_adjusted =
+      adjusted_p < 0.05,
+
+    positive_interval =
+      conf_low > 0
+  ) |>
+  ungroup()
+
+knitr::kable(
+  baseline_predictive_bootstrap_results |>
+    filter(
+      block_days == 14
+    ),
+  digits = 6
+)
+```
+
+## Predictive Inference Across Block Lengths
+
+```{r baseline-bootstrap-block-length-sensitivity}
+baseline_predictive_block_sensitivity <-
+  baseline_predictive_bootstrap_results |>
+  filter(
+    metric %in% c(
+      "MSE_reduction",
+      "MAE_reduction",
+      "accuracy_change_pp"
+    )
+  ) |>
+  select(
+    comparison,
+    metric,
+    block_days,
+    estimate,
+    adjusted_p
+  ) |>
+  pivot_wider(
+    names_from = block_days,
+    values_from = adjusted_p,
+    names_prefix = "Holm_p_"
+  )
+
+knitr::kable(
+  baseline_predictive_block_sensitivity,
+  digits = 5
+)
+```
+
+## Predictive Improvement Confidence Intervals
+
+```{r baseline-bootstrap-confidence-interval-plot}
+baseline_predictive_bootstrap_results |>
+  filter(
+    metric %in% c(
+      "MAE_reduction",
+      "RMSE_reduction",
+      "accuracy_change_pp"
+    )
+  ) |>
+  mutate(
+    block_days = factor(
+      block_days,
+      levels = c(7, 14, 28),
+      labels = c(
+        "7 days",
+        "14 days",
+        "28 days"
+      )
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = comparison,
+      y = estimate,
+      color = block_days
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray40"
+  ) +
+  geom_pointrange(
+    aes(
+      ymin = conf_low,
+      ymax = conf_high
+    ),
+    position = position_dodge(
+      width = 0.55
+    )
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  scale_color_manual(
+    values = c(
+      "7 days" = "#2166AC",
+      "14 days" = "#D6604D",
+      "28 days" = "#43936C"
+    )
+  ) +
+  labs(
+    title = "Uncertainty in Incremental Forecast Improvements",
+    subtitle = "Season-stratified calendar moving-block bootstrap; pointwise 95% intervals",
+    x = "Forecast comparison",
+    y = "Predictive improvement",
+    color = "Block length"
+  )
+```
+
+## Primary Predictive Hypothesis
+
+```{r baseline-primary-predictive-hypothesis}
+baseline_primary_predictive_result <-
+  baseline_predictive_bootstrap_results |>
+  filter(
+    comparison == "P1 vs P2",
+    block_days == 14,
+    metric == "MSE_reduction"
+  ) |>
+  mutate(
+    reject_primary =
+      centered_p < 0.05
+  )
+
+knitr::kable(
+  baseline_primary_predictive_result,
+  digits = 6
+)
+```
+
+## Predictive Bootstrap Validation
+
+```{r baseline-predictive-bootstrap-validation}
+baseline_predictive_bootstrap_checks <- tibble(
+  check = c(
+    "Five paired model comparisons",
+    "Three calendar block lengths",
+    "Expected bootstrap draw count",
+    "Finite bootstrap loss estimates",
+    "Complete bootstrap repetitions",
+    "Valid p-values",
+    "Ordered confidence intervals",
+    "No final test observations"
+  ),
+
+  passed = c(
+    n_distinct(
+      baseline_predictive_bootstrap_draws$comparison
+    ) == 5,
+
+    n_distinct(
+      baseline_predictive_bootstrap_draws$block_days
+    ) == 3,
+
+    nrow(
+      baseline_predictive_bootstrap_draws
+    ) ==
+      5 * 3 *
+      baseline_bootstrap_repetitions,
+
+    all(
+      is.finite(
+        baseline_predictive_bootstrap_draws$MSE_reduction
+      )
+    ) &&
+      all(
+        is.finite(
+          baseline_predictive_bootstrap_draws$MAE_reduction
+        )
+      ) &&
+      all(
+        is.finite(
+          baseline_predictive_bootstrap_draws$RMSE_reduction
+        )
+      ) &&
+      all(
+        is.finite(
+          baseline_predictive_bootstrap_draws$accuracy_change_pp
+        )
+      ),
+
+    all(
+      baseline_predictive_bootstrap_results$repetitions ==
+        baseline_bootstrap_repetitions
+    ),
+
+    all(
+      baseline_predictive_bootstrap_results$centered_p >= 0 &
+        baseline_predictive_bootstrap_results$centered_p <= 1
+    ),
+
+    all(
+      baseline_predictive_bootstrap_results$conf_low <=
+        baseline_predictive_bootstrap_results$conf_high
+    ),
+
+    all(
+      baseline_paired_predictions$season %in%
+        c(2021, 2022)
+    )
+  )
+)
+
+knitr::kable(
+  baseline_predictive_bootstrap_checks
+)
+
+stopifnot(
+  all(
+    baseline_predictive_bootstrap_checks$passed
+  )
+)
+```
+
+# Baseline Model Designation
+
+```{r baseline-final-model-designation}
+baseline_model_designation <- tibble(
+  model = c(
+    "M3", "M4", "M5", "M6",
+    "P1", "P2", "P3", "P4"
+  ),
+
+  framework = c(
+    rep("Explanatory", 4),
+    rep("Predictive", 4)
+  ),
+
+  role = c(
+    "Quality-only reference",
+    "Parsimonious scheduling",
+    "Comprehensive scheduling",
+    "Full scheduling and workload",
+    "Quality-only forecast",
+    "Parsimonious scheduling forecast",
+    "Extended scheduling forecast",
+    "Full-feature forecast"
+  ),
+
+  scheduling = c(
+    FALSE, TRUE, TRUE, TRUE,
+    FALSE, TRUE, TRUE, TRUE
+  ),
+
+  player_workload = c(
+    FALSE, FALSE, FALSE, TRUE,
+    FALSE, FALSE, FALSE, TRUE
+  ),
+
+  primary_reference = c(
+    TRUE, FALSE, FALSE, FALSE,
+    TRUE, FALSE, FALSE, FALSE
+  ),
+
+  primary_scheduling = c(
+    FALSE, TRUE, FALSE, FALSE,
+    FALSE, TRUE, FALSE, FALSE
+  )
+)
+
+knitr::kable(
+  baseline_model_designation
+)
+```
+
+## Baseline Model Comparison Registry
+
+```{r baseline-final-model-registry}
+baseline_final_models <- c(
+  baseline_nested_models[
+    c("M3", "M4", "M5", "M6")
+  ],
+
+  baseline_predictive_models[
+    c("P1", "P2", "P3", "P4")
+  ]
+)
+
+baseline_final_model_registry <- imap_dfr(
+  baseline_final_models,
+  function(fitted_model, model_name) {
+
+    tibble(
+      model = model_name,
+
+      observations = stats::nobs(
+        fitted_model
+      ),
+
+      coefficients = fitted_model$rank,
+
+      formula = paste(
+        deparse(formula(fitted_model)),
+        collapse = " "
+      ),
+
+      R_squared =
+        summary(fitted_model)$r.squared,
+
+      adjusted_R_squared =
+        summary(fitted_model)$adj.r.squared,
+
+      training_MAE = mean(
+        abs(residuals(fitted_model))
+      ),
+
+      training_RMSE = sqrt(
+        mean(residuals(fitted_model)^2)
+      ),
+
+      residual_scale =
+        summary(fitted_model)$sigma,
+
+      AIC = AIC(fitted_model),
+
+      BIC = BIC(fitted_model)
+    )
+  }
+) |>
+  left_join(
+    baseline_model_designation,
+    by = "model",
+    relationship = "one-to-one"
+  )
+
+knitr::kable(
+  baseline_final_model_registry |>
+    select(
+      model,
+      framework,
+      observations,
+      coefficients,
+      R_squared,
+      adjusted_R_squared,
+      training_MAE,
+      training_RMSE,
+      residual_scale
+    ),
+  digits = 5
+)
+```
+
+## Final Baseline Model Validation
+
+```{r baseline-final-model-validation}
+baseline_final_model_checks <- tibble(
+  check = c(
+    "Eight designated baseline models",
+    "Unique model identifiers",
+    "Complete model registry",
+    "Common training observations",
+    "All models full rank",
+    "All fitted coefficients finite",
+    "Explanatory reference available",
+    "Predictive reference available",
+    "Explanatory scheduling model available",
+    "Predictive scheduling model available",
+    "Predictive validation completed",
+    "Predictive bootstrap validation completed",
+    "Final test set untouched"
+  ),
+
+  passed = c(
+    length(baseline_final_models) == 8,
+
+    !anyDuplicated(
+      names(baseline_final_models)
+    ),
+
+    all(
+      complete.cases(
+        baseline_final_model_registry
+      )
+    ),
+
+    all(
+      baseline_final_model_registry$observations ==
+        16452
+    ),
+
+    all(
+      vapply(
+        baseline_final_models,
+        function(model) {
+          model$rank == length(coef(model))
+        },
+        logical(1)
+      )
+    ),
+
+    all(
+      vapply(
+        baseline_final_models,
+        function(model) {
+          all(is.finite(coef(model)))
+        },
+        logical(1)
+      )
+    ),
+
+    "M3" %in% names(baseline_final_models),
+
+    "P1" %in% names(baseline_final_models),
+
+    "M4" %in% names(baseline_final_models),
+
+    "P2" %in% names(baseline_final_models),
+
+    all(
+      baseline_predictive_validation_checks$passed
+    ),
+
+    all(
+      baseline_predictive_bootstrap_checks$passed
+    ),
+
+    all(
+      baseline_validation_predictions$season < 2023
+    )
+  )
+)
+
+knitr::kable(
+  baseline_final_model_checks
+)
+
+stopifnot(
+  all(baseline_final_model_checks$passed)
+)
+```
+
+# Baseline Output Persistence
+
+## Output Directory Structure
+
+```{r baseline-output-directories}
+baseline_output_dir <- file.path(
+  "results",
+  "nba",
+  "baseline"
+)
+
+baseline_output_directories <- c(
+  models = file.path(
+    baseline_output_dir, "models"
+  ),
+  inference = file.path(
+    baseline_output_dir, "inference"
+  ),
+  prediction = file.path(
+    baseline_output_dir, "prediction"
+  ),
+  diagnostics = file.path(
+    baseline_output_dir, "diagnostics"
+  ),
+  tables = file.path(
+    baseline_output_dir, "tables"
+  )
+)
+
+invisible(
+  lapply(
+    baseline_output_directories,
+    dir.create,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+)
+
+stopifnot(
+  all(
+    dir.exists(baseline_output_directories)
+  )
+)
+
+knitr::kable(
+  tibble(
+    category = names(
+      baseline_output_directories
+    ),
+    directory = unname(
+      baseline_output_directories
+    ),
+    exists = dir.exists(
+      baseline_output_directories
+    )
+  )
+)
+```
+
+## Analysis Object Inventory
+
+```{r baseline-persistence-inventory}
+baseline_persistence_environment <-
+  environment()
+
+baseline_available_objects <- ls(
+  envir = baseline_persistence_environment
+)
+
+baseline_persistence_names <-
+  baseline_available_objects[
+    grepl(
+      paste0(
+        "^(",
+        "baseline_|",
+        "groupwise_|",
+        "schedule_regression_groups",
+        ")"
+      ),
+      baseline_available_objects
+    )
+  ]
+
+baseline_persistence_inventory <- map_dfr(
+  baseline_persistence_names,
+  function(object_name) {
+
+    object <- get(
+      object_name,
+      envir = baseline_persistence_environment,
+      inherits = FALSE
+    )
+
+    tibble(
+      object_name = object_name,
+
+      object_class = paste(
+        class(object),
+        collapse = ", "
+      ),
+
+      size_mb = as.numeric(
+        object.size(object)
+      ) / 1024^2,
+
+      is_function = is.function(object),
+
+      is_dataframe = is.data.frame(object),
+
+      is_list = is.list(object),
+
+      rows = if (
+        is.data.frame(object)
+      ) {
+        nrow(object)
+      } else {
+        NA_integer_
+      },
+
+      columns = if (
+        is.data.frame(object)
+      ) {
+        ncol(object)
+      } else {
+        NA_integer_
+      }
+    )
+  }
+)
+
+knitr::kable(
+  baseline_persistence_inventory |>
+    arrange(desc(size_mb)),
+  digits = 4
+)
+```
+
+## Persistence Inventory Summary
+
+```{r baseline-persistence-inventory-summary}
+baseline_persistence_summary <-
+  baseline_persistence_inventory |>
+  summarise(
+    objects = n(),
+
+    dataframes = sum(is_dataframe),
+
+    functions = sum(is_function),
+
+    other_lists = sum(
+      is_list & !is_dataframe
+    ),
+
+    total_size_mb = sum(size_mb),
+
+    largest_object_mb = max(size_mb),
+
+    objects_above_10mb = sum(
+      size_mb > 10
+    ),
+
+    objects_above_100mb = sum(
+      size_mb > 100
+    )
+  )
+
+knitr::kable(
+  baseline_persistence_summary,
+  digits = 3
+)
+```
+
+## Required Baseline Outputs
+
+```{r baseline-required-output-inventory}
+baseline_required_output_names <- c(
+  "baseline_final_models",
+  "baseline_final_model_registry",
+  "baseline_model_designation",
+  "baseline_nested_models",
+  "baseline_nested_specifications",
+  "baseline_predictive_models",
+  "baseline_predictive_specifications",
+  "baseline_validation_predictions",
+  "baseline_validation_performance",
+  "baseline_validation_incremental",
+  "baseline_validation_season_performance",
+  "baseline_predictive_bootstrap_results",
+  "baseline_predictive_bootstrap_draws",
+  "baseline_primary_predictive_result",
+  "baseline_predictive_block_sensitivity",
+  "baseline_paired_loss_summary",
+  "baseline_classification_comparison",
+  "baseline_final_model_checks",
+  "baseline_predictive_bootstrap_checks",
+  "baseline_predictive_validation_checks",
+  "groupwise_model_validation",
+  "schedule_regression_groups"
+)
+
+baseline_required_output_inventory <- tibble(
+  object_name = baseline_required_output_names,
+
+  available = vapply(
+    baseline_required_output_names,
+    function(object_name) {
+
+      exists(
+        object_name,
+        envir = baseline_persistence_environment,
+        inherits = FALSE
+      )
+    },
+    logical(1)
+  )
+)
+
+knitr::kable(
+  baseline_required_output_inventory
+)
+
+stopifnot(
+  all(
+    baseline_required_output_inventory$available
+  )
+)
+```
+
+## Permanent Output Selection
+
+```{r baseline-permanent-output-selection}
+baseline_model_output_names <- c(
+  "baseline_nested_models",
+  "baseline_predictive_models",
+  "baseline_nested_specifications",
+  "baseline_predictive_specifications",
+  "baseline_quality_specifications",
+  "schedule_regression_groups",
+  "baseline_schedule_groups",
+  "baseline_quality_features",
+  "baseline_candidate_features"
+)
+
+baseline_result_inventory <-
+  baseline_persistence_inventory |>
+  filter(
+    is_dataframe,
+    !object_name %in% c(
+      "baseline_opponent_timezone_metadata",
+      "baseline_game_structure"
+    )
+  )
+
+baseline_result_inventory <-
+  baseline_result_inventory |>
+  mutate(
+    category = case_when(
+      grepl(
+        "predictive|prediction|forecast|paired|classification|validation_performance|validation_incremental|validation_season",
+        object_name
+      ) ~ "prediction",
+
+      grepl(
+        "residual|influence|diagnostic|vif|conditioning|heteroskedasticity|extreme_clock|conditional_variance",
+        object_name
+      ) ~ "diagnostics",
+
+      grepl(
+        "groupwise|omnibus|hac|equivalence|contrast|coefficient|incremental_performance",
+        object_name
+      ) ~ "inference",
+
+      TRUE ~ "tables"
+    )
+  )
+
+# Identify additional standalone inference and practical-effect tables.
+
+baseline_additional_names <- ls(
+  envir = baseline_persistence_environment,
+  pattern = paste0(
+    "^(",
+    "omnibus_|",
+    "recovery_|",
+    "circadian_|",
+    "equivalence_|",
+    "practical_|",
+    "back_to_back_|",
+    "b2b_|",
+    "joint_rest_|",
+    "joint_recovery_|",
+    "team_season_|",
+    "win_probability_",
+    ")"
+  )
+)
+
+baseline_additional_inventory <- tibble(
+  object_name = character(),
+  category = character(),
+  size_mb = numeric()
+)
+
+for (object_name in baseline_additional_names) {
+
+  object <- get(
+    object_name,
+    envir = baseline_persistence_environment,
+    inherits = FALSE
+  )
+
+  if (is.data.frame(object)) {
+
+    baseline_additional_inventory <- bind_rows(
+      baseline_additional_inventory,
+      tibble(
+        object_name = object_name,
+        category = "inference",
+        size_mb = as.numeric(
+          object.size(object)
+        ) / 1024^2
+      )
+    )
+  }
+}
+
+baseline_permanent_outputs <- bind_rows(
+  baseline_persistence_inventory |>
+    filter(
+      object_name %in%
+        baseline_model_output_names
+    ) |>
+    transmute(
+      object_name,
+      category = "models",
+      size_mb
+    ),
+
+  baseline_result_inventory |>
+    select(
+      object_name,
+      category,
+      size_mb
+    ),
+
+  baseline_additional_inventory
+) |>
+  distinct(
+    object_name,
+    .keep_all = TRUE
+  ) |>
+  arrange(
+    category,
+    object_name
+  )
+
+stopifnot(
+  !anyDuplicated(
+    baseline_permanent_outputs$object_name
+  ),
+  all(
+    baseline_model_output_names %in%
+      baseline_permanent_outputs$object_name
+  )
+)
+
+knitr::kable(
+  baseline_permanent_outputs |>
+    group_by(category) |>
+    summarise(
+      objects = n(),
+      size_mb = sum(size_mb),
+      .groups = "drop"
+    ),
+  digits = 4
+)
+```
+
+## Output Serialization
+
+```{r baseline-output-serialization}
+baseline_write_output <- function(
+  object_name,
+  category
+) {
+
+  object <- get(
+    object_name,
+    envir = baseline_persistence_environment,
+    inherits = FALSE
+  )
+
+  output_path <- file.path(
+    baseline_output_directories[[category]],
+    paste0(object_name, ".rds")
+  )
+
+  # Remove fitted-model formula environment dependencies.
+
+  if (
+    object_name %in% c(
+      "baseline_nested_models",
+      "baseline_predictive_models"
+    )
+  ) {
+
+    object <- lapply(
+      object,
+      function(fit) {
+
+        if (inherits(fit, "lm")) {
+
+          attr(
+            fit$terms,
+            ".Environment"
+          ) <- baseenv()
+
+          if (!is.null(fit$model)) {
+
+            model_terms <- attr(
+              fit$model,
+              "terms"
+            )
+
+            if (!is.null(model_terms)) {
+
+              attr(
+                model_terms,
+                ".Environment"
+              ) <- baseenv()
+
+              attr(
+                fit$model,
+                "terms"
+              ) <- model_terms
+            }
+          }
+        }
+
+        fit
+      }
+    )
+  }
+
+  saveRDS(
+    object,
+    file = output_path,
+    compress = "gzip"
+  )
+
+  restored_object <- readRDS(
+    output_path
+  )
+
+  comparison <- all.equal(
+    object,
+    restored_object,
+    check.environment = FALSE
+  )
+
+  csv_path <- NA_character_
+
+  if (
+    is.data.frame(object) &&
+      !any(vapply(object, is.list, logical(1)))
+  ) {
+
+    csv_path <- file.path(
+      baseline_output_directories[[category]],
+      paste0(object_name, ".csv")
+    )
+
+    readr::write_csv(
+      object,
+      csv_path
+    )
+  }
+
+  tibble(
+    object_name = object_name,
+    category = category,
+    rds_path = output_path,
+    csv_path = csv_path,
+    file_size_mb =
+      file.info(output_path)$size / 1024^2,
+    strictly_identical = identical(
+      object,
+      restored_object
+    ),
+    verified = isTRUE(comparison),
+    diagnostic = if (
+      isTRUE(comparison)
+    ) {
+      "Passed"
+    } else {
+      paste(
+        comparison,
+        collapse = "; "
+      )
+    }
+  )
+}
+
+baseline_output_manifest <- map2_dfr(
+  baseline_permanent_outputs$object_name,
+  baseline_permanent_outputs$category,
+  baseline_write_output
+)
+
+print(
+  baseline_output_manifest |>
+    select(
+      object_name,
+      category,
+      file_size_mb,
+      strictly_identical,
+      verified,
+      diagnostic
+    ),
+  n = Inf,
+  width = Inf
+)
+
+readr::write_csv(
+  baseline_output_manifest,
+  file.path(
+    baseline_output_dir,
+    "baseline_output_manifest.csv"
+  )
+)
+
+stopifnot(
+  all(baseline_output_manifest$verified)
+)
+```
+
+## Output Persistence Summary
+
+```{r baseline-output-persistence-summary}
+baseline_output_summary <-
+  baseline_output_manifest |>
+  group_by(category) |>
+  summarise(
+    objects = n(),
+    verified_objects = sum(verified),
+    csv_exports = sum(!is.na(csv_path)),
+    total_size_mb = sum(file_size_mb),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  baseline_output_summary,
+  digits = 4
+)
+
+baseline_total_output_summary <- tibble(
+  saved_objects = nrow(
+    baseline_output_manifest
+  ),
+
+  verified_objects = sum(
+    baseline_output_manifest$verified
+  ),
+
+  strictly_identical_objects = sum(
+    baseline_output_manifest$strictly_identical
+  ),
+
+  csv_exports = sum(
+    !is.na(baseline_output_manifest$csv_path)
+  ),
+
+  total_rds_size_mb = sum(
+    baseline_output_manifest$file_size_mb
+  ),
+
+  verification_rate = mean(
+    baseline_output_manifest$verified
+  )
+)
+
+knitr::kable(
+  baseline_total_output_summary,
+  digits = 4
+)
+```
+
+## Computational Environment
+
+```{r baseline-session-information}
+capture.output(
+  sessionInfo(),
+  file = file.path(
+    baseline_output_dir,
+    "session_info.txt"
+  )
+)
+
+stopifnot(
+  file.exists(
+    file.path(
+      baseline_output_dir,
+      "session_info.txt"
+    )
+  )
+)
+```
+
+## Restored Model Verification
+
+```{r baseline-restored-model-verification}
+baseline_restored_nested_models <- readRDS(
+  file.path(
+    baseline_output_directories[["models"]],
+    "baseline_nested_models.rds"
+  )
+)
+
+baseline_restored_predictive_models <- readRDS(
+  file.path(
+    baseline_output_directories[["models"]],
+    "baseline_predictive_models.rds"
+  )
+)
+
+baseline_original_model_collection <- c(
+  baseline_nested_models,
+  baseline_predictive_models
+)
+
+baseline_restored_model_collection <- c(
+  baseline_restored_nested_models,
+  baseline_restored_predictive_models
+)
+
+stopifnot(
+  length(baseline_restored_model_collection) == 12,
+  identical(
+    names(baseline_original_model_collection),
+    names(baseline_restored_model_collection)
+  )
+)
+
+baseline_restored_model_verification <- imap_dfr(
+  baseline_restored_model_collection,
+  function(restored_model, model_name) {
+
+    original_model <-
+      baseline_original_model_collection[[model_name]]
+
+    original_predictions <- predict(
+      original_model,
+      newdata = nba_schedule_train
+    )
+
+    restored_predictions <- predict(
+      restored_model,
+      newdata = nba_schedule_train
+    )
+
+    coefficient_difference <- max(
+      abs(
+        coef(original_model) -
+          coef(restored_model)
+      )
+    )
+
+    prediction_difference <- max(
+      abs(
+        original_predictions -
+          restored_predictions
+      )
+    )
+
+    fitted_difference <- max(
+      abs(
+        fitted(original_model) -
+          restored_predictions
+      )
+    )
+
+    tibble(
+      model = model_name,
+
+      observations = length(
+        restored_predictions
+      ),
+
+      coefficients_identical = identical(
+        coef(original_model),
+        coef(restored_model)
+      ),
+
+      maximum_coefficient_difference =
+        coefficient_difference,
+
+      maximum_prediction_difference =
+        prediction_difference,
+
+      maximum_fitted_difference =
+        fitted_difference,
+
+      finite_predictions = all(
+        is.finite(restored_predictions)
+      ),
+
+      verified =
+        coefficient_difference < 1e-10 &&
+        prediction_difference < 1e-10 &&
+        fitted_difference < 1e-8 &&
+        all(is.finite(restored_predictions))
+    )
+  }
+)
+
+knitr::kable(
+  baseline_restored_model_verification,
+  digits = 10
+)
+
+stopifnot(
+  all(
+    baseline_restored_model_verification$verified
+  )
+)
+```
+
+## Final Output Integrity
+
+```{r baseline-final-output-integrity}
+baseline_final_output_checks <- tibble(
+  check = c(
+    "All output directories available",
+    "Unique persisted object names",
+    "All RDS files available",
+    "All CSV exports available",
+    "All serialized objects verified",
+    "All serialized objects strictly identical",
+    "All twelve regression models restored",
+    "Restored model coefficients identical",
+    "Restored model predictions verified",
+    "Baseline model validation passed",
+    "Session information available",
+    "Output manifest available"
+  ),
+
+  passed = c(
+    all(
+      dir.exists(baseline_output_directories)
+    ),
+
+    !anyDuplicated(
+      baseline_output_manifest$object_name
+    ),
+
+    all(
+      file.exists(
+        baseline_output_manifest$rds_path
+      )
+    ),
+
+    all(
+      file.exists(
+        na.omit(
+          baseline_output_manifest$csv_path
+        )
+      )
+    ),
+
+    all(
+      baseline_output_manifest$verified
+    ),
+
+    all(
+      baseline_output_manifest$strictly_identical
+    ),
+
+    length(
+      baseline_restored_model_collection
+    ) == 12,
+
+    all(
+      baseline_restored_model_verification$
+        coefficients_identical
+    ),
+
+    all(
+      baseline_restored_model_verification$verified
+    ),
+
+    all(
+      baseline_final_model_checks$passed
+    ),
+
+    file.exists(
+      file.path(
+        baseline_output_dir,
+        "session_info.txt"
+      )
+    ),
+
+    file.exists(
+      file.path(
+        baseline_output_dir,
+        "baseline_output_manifest.csv"
+      )
+    )
+  )
+)
+
+knitr::kable(
+  baseline_final_output_checks
+)
+
+stopifnot(
+  all(
+    baseline_final_output_checks$passed
+  )
+)
+```
+
+## Final Verification Records
+
+```{r baseline-save-final-verification}
+baseline_verification_records <- list(
+  baseline_restored_model_verification =
+    baseline_restored_model_verification,
+
+  baseline_final_output_checks =
+    baseline_final_output_checks,
+
+  baseline_total_output_summary =
+    baseline_total_output_summary
+)
+
+iwalk(
+  baseline_verification_records,
+  function(object, object_name) {
+
+    output_path <- file.path(
+      baseline_output_directories[["tables"]],
+      paste0(object_name, ".rds")
+    )
+
+    saveRDS(
+      object,
+      output_path
+    )
+
+    readr::write_csv(
+      object,
+      file.path(
+        baseline_output_directories[["tables"]],
+        paste0(object_name, ".csv")
+      )
+    )
+
+    stopifnot(
+      identical(
+        object,
+        readRDS(output_path)
+      )
+    )
+  }
+)
+
+cat(
+  "BASELINE MODEL AND OUTPUT VALIDATION: PASSED\n"
+)
+```
+
+
+

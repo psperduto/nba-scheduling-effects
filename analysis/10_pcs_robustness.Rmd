@@ -1,0 +1,1914 @@
+---
+title: "10 - PCS Stability and Robustness"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+# 10.1 Initialization
+
+```{r}
+library(tidyverse)
+library(here)
+
+set.seed(534)
+
+pcs_paths <- list(
+  ratings = here("results", "nba", "ratings"),
+  scheduling = here("results", "nba", "scheduling"),
+  predictive = here("results", "nba", "predictive"),
+  output = here("results", "nba", "pcs")
+)
+
+for (folder in c("tables", "models", "checkpoints", "functions")) {
+  dir.create(
+    file.path(pcs_paths$output, folder),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+```
+
+## 10.1.1 Recover Saved Results
+
+```{r}
+pcs_read <- function(component, path) {
+  readRDS(file.path(pcs_paths[[component]], path))
+}
+
+pcs_population <- pcs_read(
+  "scheduling",
+  "checkpoints/07_analysis_population.rds"
+)
+
+pcs_feature_groups <- pcs_read(
+  "scheduling",
+  "models/scheduling_feature_groups.rds"
+)
+
+pcs_functions <- pcs_read(
+  "scheduling",
+  "functions/scheduling_functions.rds"
+)
+
+pcs_manifests <- list(
+  ratings = pcs_read(
+    "ratings",
+    "ratings_manifest.rds"
+  ),
+  scheduling = pcs_read(
+    "scheduling",
+    "scheduling_manifest.rds"
+  ),
+  predictive = pcs_read(
+    "predictive",
+    "predictive_manifest.rds"
+  )
+)
+```
+
+## 10.1.2 Existing Stability Evidence
+
+```{r}
+pcs_scheduling_tables <- c(
+  "omnibus_inference",
+  "conditional_inference",
+  "robust_contrasts",
+  "bandwidth_sensitivity",
+  "specification_sensitivity",
+  "nonlinear_validation",
+  "interaction_inference",
+  "hierarchical_variances",
+  "fairness_distribution"
+)
+
+pcs_predictive_tables <- c(
+  "performance",
+  "ablation",
+  "seasonal_ablation",
+  "primary_inference",
+  "inference_sensitivity"
+)
+
+pcs_existing_scheduling <- setNames(
+  map(
+    pcs_scheduling_tables,
+    ~ pcs_read(
+      "scheduling",
+      paste0("tables/", .x, ".rds")
+    )
+  ),
+  pcs_scheduling_tables
+)
+
+pcs_existing_predictive <- setNames(
+  map(
+    pcs_predictive_tables,
+    ~ pcs_read(
+      "predictive",
+      paste0("tables/", .x, ".rds")
+    )
+  ),
+  pcs_predictive_tables
+)
+
+bind_rows(
+  imap_dfr(
+    pcs_existing_scheduling,
+    ~ tibble(
+      phase = "07",
+      table = .y,
+      rows = nrow(.x)
+    )
+  ),
+  imap_dfr(
+    pcs_existing_predictive,
+    ~ tibble(
+      phase = "09",
+      table = .y,
+      rows = nrow(.x)
+    )
+  )
+) |>
+  knitr::kable()
+```
+
+## 10.1.3 Analytical Population
+
+```{r}
+pcs_data <- pcs_population$analysis_data |>
+  filter(season %in% 2006:2020) |>
+  arrange(game_date, game_id)
+
+pcs_extended_features <- unlist(
+  pcs_feature_groups[
+    c(
+      "Recovery",
+      "Congestion",
+      "Travel",
+      "Circadian",
+      "Dynamic_fatigue"
+    )
+  ],
+  use.names = FALSE
+)
+
+pcs_required <- c(
+  "game_id",
+  "game_date",
+  "season",
+  "point_margin",
+  "quality_expected_margin",
+  pcs_extended_features
+)
+
+stopifnot(
+  all(pcs_required %in% names(pcs_data))
+)
+
+pcs_primary_data <- pcs_data |>
+  filter(
+    if_all(
+      all_of(pcs_required),
+      ~ !is.na(.x)
+    )
+  ) |>
+  mutate(season_factor = factor(season))
+
+pcs_primary_data |>
+  group_by(season) |>
+  summarise(
+    games = n(),
+    mean_margin = mean(point_margin),
+    margin_sd = sd(point_margin),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 4)
+
+rm(pcs_population)
+gc()
+```
+
+## 10.1.4 Initialization Checks
+
+```{r}
+pcs_initial_checks <- tibble(
+  check = c(
+    "Unique games",
+    "Training seasons only",
+    "Primary population reproduced",
+    "Phase 07 validation passed",
+    "Phase 09 validation passed",
+    "Existing stability tables recovered"
+  ),
+  passed = c(
+    !anyDuplicated(pcs_primary_data$game_id),
+
+    all(pcs_primary_data$season %in% 2006:2020),
+
+    nrow(pcs_primary_data) ==
+      pcs_manifests$scheduling$training_games,
+
+    all(pcs_manifests$scheduling$validation$passed),
+
+    all(pcs_manifests$predictive$validation$passed),
+
+    length(pcs_existing_scheduling) == 9 &&
+      length(pcs_existing_predictive) == 5
+  )
+)
+
+knitr::kable(pcs_initial_checks)
+
+stopifnot(all(pcs_initial_checks$passed))
+
+names(pcs_functions)
+
+names(pcs_primary_data)[
+  grepl(
+    "quality|expected_margin|fatigue_hl",
+    names(pcs_primary_data)
+  )
+]
+```
+
+
+# 10.2 Analytical Judgment Calls
+
+```{r}
+pcs_judgment_calls <- tribble(
+  ~component, ~primary_decision, ~perturbation,
+
+  "Data population",
+  "Non-neutral regular season games",
+  "Alternative completeness requirements",
+
+  "Historical coverage",
+  "2006-2020 training seasons",
+  "Exclude shortened and disrupted seasons",
+
+  "Temporal partition",
+  "Chronological training and validation",
+  "Season-specific evaluation",
+
+  "Team quality",
+  "Adaptive continuous-margin rating",
+  "Alternative quality controls",
+
+  "Recovery",
+  "Categorical days of rest",
+  "Nonlinear recovery specification",
+
+  "Accumulated fatigue",
+  "Two-day half-life",
+  "One-day and three-day half-lives",
+
+  "Regression specification",
+  "Fixed quality offset",
+  "Estimated quality coefficients",
+
+  "Functional form",
+  "Additive linear specification",
+  "GAM and interaction specifications",
+
+  "Franchise heterogeneity",
+  "Common scheduling coefficients",
+  "Hierarchical random effects",
+
+  "Statistical inference",
+  "14-day calendar HAC",
+  "7-day and 28-day HAC",
+
+  "Predictive inference",
+  "14-day circular block bootstrap",
+  "7-day and 28-day blocks",
+
+  "Predictive model class",
+  "Regularized linear regression",
+  "Random Forest and XGBoost",
+
+  "Multiplicity",
+  "Holm adjustment",
+  "Unadjusted inference comparison"
+)
+
+knitr::kable(pcs_judgment_calls)
+```
+
+## 10.2.1 Primary Quantities of Interest
+
+```{r}
+pcs_quantities <- tribble(
+  ~quantity, ~unit, ~interpretation,
+
+  "Home B2B penalty",
+  "Points",
+  "Home team zero versus one rest day",
+
+  "Away B2B penalty",
+  "Points",
+  "Away team zero versus one rest day",
+
+  "B2B reversal",
+  "Points",
+  "Transfer B2B disadvantage between teams",
+
+  "Home circadian contrast",
+  "Points per hour",
+  "Clock advance versus clock delay",
+
+  "Away circadian contrast",
+  "Points per hour",
+  "Clock advance versus clock delay",
+
+  "Scheduling partial R-squared",
+  "Proportion",
+  "Incremental explanatory contribution",
+
+  "Predictive loss reduction",
+  "Squared points",
+  "Incremental predictive contribution"
+)
+
+knitr::kable(pcs_quantities)
+```
+
+## 10.2.2 Perturbation Inventory
+
+```{r}
+pcs_perturbations <- tribble(
+  ~dimension, ~analysis, ~status,
+
+  "Data", "Exclude 2012 season", "New",
+  "Data", "Exclude 2020 season", "New",
+  "Data", "Exclude both disrupted seasons", "New",
+  "Data", "Leave-one-season-out", "New",
+
+  "Team quality", "Alternative rating controls", "New",
+
+  "Features", "One-day fatigue half-life", "New",
+  "Features", "Three-day fatigue half-life", "New",
+
+  "Specification", "Calibrated versus offset", "Existing",
+  "Specification", "Nonlinear recovery", "Existing",
+  "Specification", "Scheduling interactions", "Existing",
+  "Specification", "Hierarchical models", "Existing",
+
+  "Inference", "HAC bandwidth sensitivity", "Existing",
+  "Inference", "Bootstrap block sensitivity", "Existing",
+
+  "Predictability", "Model-class perturbation", "Existing",
+  "Predictability", "Seasonal validation", "Existing"
+)
+
+knitr::kable(pcs_perturbations)
+
+pcs_perturbations |>
+  count(dimension, status) |>
+  knitr::kable()
+```
+
+## 10.2.3 Recovered Object Definitions
+
+```{r}
+names(pcs_functions)
+
+map(pcs_functions, function(f) {
+  if (is.function(f)) {
+    names(formals(f))
+  } else {
+    class(f)
+  }
+})
+
+names(pcs_primary_data)[
+  grepl(
+    "quality|expected_margin|fatigue_hl",
+    names(pcs_primary_data)
+  )
+]
+
+pcs_existing_scheduling$specification_sensitivity
+
+pcs_existing_scheduling$bandwidth_sensitivity
+```
+
+# 10.3 Data Perturbations and Seasonal Stability
+
+## 10.3.1 Perturbation Estimation Engine
+
+```{r}
+pcs_hac <- pcs_functions$schedule_calendar_hac
+pcs_contrast <- pcs_functions$schedule_robust_contrast
+pcs_wald <- pcs_functions$schedule_joint_wald
+
+pcs_contrasts <- list(
+  "Home B2B penalty" = c(
+    "home_rest_category0 days" = 1
+  ),
+
+  "Away B2B penalty" = c(
+    "away_rest_category0 days" = -1
+  ),
+
+  "B2B disadvantage reversal" = c(
+    "home_rest_category0 days" = -1,
+    "away_rest_category0 days" = 1
+  ),
+
+  "Home clock advance versus delay" = c(
+    clock_advance_hours = 1,
+    clock_delay_hours = -1
+  ),
+
+  "Away clock advance versus delay" = c(
+    opp_clock_advance_hours = -1,
+    opp_clock_delay_hours = 1
+  )
+)
+
+pcs_estimate <- function(
+    data,
+    perturbation_id,
+    dimension_id,
+    features = pcs_extended_features,
+    quality_offset = "quality_expected_margin",
+    bandwidth = 14) {
+
+  data <- droplevels(data)
+
+  required <- c(
+    "point_margin",
+    "season_factor",
+    "game_date",
+    "season",
+    quality_offset,
+    features
+  )
+
+  data <- data[
+    complete.cases(data[, required]),
+  ]
+
+  offset_term <- paste0(
+    "offset(", quality_offset, ")"
+  )
+
+  reduced_formula <- reformulate(
+    c("season_factor", offset_term),
+    response = "point_margin"
+  )
+
+  expanded_formula <- reformulate(
+    c("season_factor", offset_term, features),
+    response = "point_margin"
+  )
+
+  reduced_fit <- lm(
+    reduced_formula,
+    data = data,
+    na.action = na.fail
+  )
+
+  expanded_fit <- lm(
+    expanded_formula,
+    data = data,
+    na.action = na.fail
+  )
+
+  stopifnot(
+    nobs(reduced_fit) == nobs(expanded_fit),
+    !anyNA(coef(expanded_fit))
+  )
+
+  V <- pcs_hac(
+    model = expanded_fit,
+    dates = data$game_date,
+    seasons = data$season,
+    bandwidth = bandwidth
+  )
+
+  estimates <- imap_dfr(
+    pcs_contrasts,
+    function(weights, contrast_id) {
+
+      stopifnot(
+        all(names(weights) %in%
+              names(coef(expanded_fit)))
+      )
+
+      pcs_contrast(
+        model = expanded_fit,
+        V = V,
+        contrast = weights,
+        label = contrast_id
+      )
+    }
+  ) |>
+    mutate(
+      p_Holm = p.adjust(
+        p_value,
+        method = "holm"
+      ),
+      perturbation = perturbation_id,
+      dimension = dimension_id,
+      games = nrow(data),
+      .before = 1
+    )
+
+  added_coefficients <- setdiff(
+    names(coef(expanded_fit)),
+    names(coef(reduced_fit))
+  )
+
+  omnibus <- pcs_wald(
+    model = expanded_fit,
+    V = V,
+    coefficients = added_coefficients
+  )
+
+  rss_reduced <- deviance(reduced_fit)
+  rss_expanded <- deviance(expanded_fit)
+
+  model_summary <- tibble(
+    dimension = dimension_id,
+    perturbation = perturbation_id,
+    games = nrow(data),
+    seasons = n_distinct(data$season),
+    RMSE = sqrt(mean(residuals(expanded_fit)^2)),
+    partial_R2 =
+      (rss_reduced - rss_expanded) / rss_reduced,
+    omnibus_p = omnibus$p_value
+  )
+
+  list(
+    estimates = estimates,
+    summary = model_summary
+  )
+}
+```
+
+## 10.3.2 Reference Model Recovery
+
+```{r}
+pcs_reference <- pcs_estimate(
+  data = pcs_primary_data,
+  perturbation_id = "Reference",
+  dimension_id = "Reference"
+)
+
+knitr::kable(
+  pcs_reference$estimates,
+  digits = 6
+)
+
+knitr::kable(
+  pcs_reference$summary,
+  digits = 6
+)
+
+pcs_reference_comparison <-
+  pcs_reference$estimates |>
+  select(contrast, estimate) |>
+  rename(recovered_estimate = estimate) |>
+  left_join(
+    pcs_existing_scheduling$specification_sensitivity |>
+      filter(specification == "Offset") |>
+      select(contrast, estimate) |>
+      rename(original_estimate = estimate),
+    by = "contrast"
+  ) |>
+  mutate(
+    absolute_error = abs(
+      recovered_estimate - original_estimate
+    )
+  )
+
+knitr::kable(
+  pcs_reference_comparison,
+  digits = 10
+)
+
+stopifnot(
+  all(is.finite(
+    pcs_reference_comparison$absolute_error
+  )),
+  all(
+    pcs_reference_comparison$absolute_error < 1e-6
+  )
+)
+```
+
+## 10.3.3 Disrupted Season Exclusions
+
+```{r}
+pcs_season_exclusions <- list(
+  "Exclude 2012" = 2012,
+  "Exclude 2020" = 2020,
+  "Exclude 2012 and 2020" = c(2012, 2020)
+)
+
+pcs_exclusion_results <- imap(
+  pcs_season_exclusions,
+  function(excluded_seasons, exclusion_id) {
+
+    pcs_estimate(
+      data = pcs_primary_data |>
+        filter(!season %in% excluded_seasons),
+      perturbation_id = exclusion_id,
+      dimension_id = "Season exclusion"
+    )
+  }
+)
+
+pcs_exclusion_estimates <- bind_rows(
+  pcs_reference$estimates,
+  map_dfr(
+    pcs_exclusion_results,
+    "estimates"
+  )
+)
+
+pcs_exclusion_summary <- bind_rows(
+  pcs_reference$summary,
+  map_dfr(
+    pcs_exclusion_results,
+    "summary"
+  )
+)
+
+knitr::kable(
+  pcs_exclusion_summary,
+  digits = 6
+)
+
+pcs_exclusion_estimates |>
+  select(contrast, perturbation, estimate) |>
+  pivot_wider(
+    names_from = perturbation,
+    values_from = estimate
+  ) |>
+  knitr::kable(digits = 4)
+```
+
+## 10.3.4 Leave-One-Season-Out Stability
+
+```{r}
+pcs_loso_results <- map(
+  2006:2020,
+  function(excluded_season) {
+
+    pcs_estimate(
+      data = pcs_primary_data |>
+        filter(season != excluded_season),
+      perturbation_id = paste(
+        "Exclude", excluded_season
+      ),
+      dimension_id = "Leave-one-season-out"
+    )
+  }
+)
+
+pcs_loso_estimates <- map_dfr(
+  pcs_loso_results,
+  "estimates"
+)
+
+pcs_loso_summary <- map_dfr(
+  pcs_loso_results,
+  "summary"
+)
+
+pcs_loso_stability <- pcs_loso_estimates |>
+  group_by(contrast) |>
+  summarise(
+    perturbations = n(),
+    mean_estimate = mean(estimate),
+    SD = sd(estimate),
+    minimum = min(estimate),
+    maximum = max(estimate),
+    negative = sum(estimate < 0),
+    positive = sum(estimate > 0),
+    significant = sum(p_Holm < 0.05),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_loso_stability,
+  digits = 5
+)
+
+knitr::kable(
+  pcs_loso_summary,
+  digits = 6
+)
+```
+
+## 10.3.5 Seasonal Stability Visualization
+
+```{r}
+pcs_loso_estimates |>
+  mutate(
+    excluded_season = as.integer(
+      sub("Exclude ", "", perturbation)
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = excluded_season,
+      y = estimate
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_hline(
+    data = pcs_reference$estimates,
+    aes(yintercept = estimate),
+    color = "#006B54",
+    linetype = "dotted",
+    linewidth = 1
+  ) +
+  geom_line(color = "#5A5C5B") +
+  geom_point(color = "#006B54", size = 2.5) +
+  facet_wrap(
+    ~ contrast,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 4)
+  ) +
+  labs(
+    title = "Leave-One-Season-Out Stability",
+    subtitle = "Dotted green lines: full training estimates",
+    x = "Excluded season",
+    y = "Estimated contrast"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## 10.3.6 Persistence
+
+```{r}
+saveRDS(
+  list(
+    reference = pcs_reference,
+    exclusion_estimates = pcs_exclusion_estimates,
+    exclusion_summary = pcs_exclusion_summary,
+    loso_estimates = pcs_loso_estimates,
+    loso_summary = pcs_loso_summary,
+    loso_stability = pcs_loso_stability
+  ),
+  file.path(
+    pcs_paths$output,
+    "checkpoints",
+    "10_data_perturbations.rds"
+  )
+)
+
+gc()
+```
+
+# 10.4 Alternative Team-Quality Controls
+
+## 10.4.1 Matched Quality-Control Population
+
+```{r}
+pcs_quality_data <- pcs_primary_data |>
+  mutate(
+    quality_recovery_offset =
+      recovery_quality_difference +
+      adaptive_home_advantage,
+
+    quality_extended_offset =
+      extended_quality_difference +
+      adaptive_home_advantage,
+
+    quality_zero_offset = 0
+  )
+
+pcs_quality_offsets <- c(
+  "E0 - Unadjusted ratings" = "quality_expected_margin",
+  "E1 - Recovery-adjusted ratings" = "quality_recovery_offset",
+  "E4 - Extended-adjusted ratings" = "quality_extended_offset",
+  "No dynamic quality" = "quality_zero_offset"
+)
+
+pcs_quality_data <- pcs_quality_data |>
+  filter(
+    if_all(
+      all_of(unname(pcs_quality_offsets)),
+      ~ is.finite(.x)
+    )
+  )
+
+tibble(
+  reference_games = nrow(pcs_primary_data),
+  matched_games = nrow(pcs_quality_data),
+  excluded_games =
+    nrow(pcs_primary_data) - nrow(pcs_quality_data)
+) |>
+  knitr::kable()
+```
+
+## 10.4.2 Quality-Control Perturbations
+
+```{r}
+pcs_quality_results <- imap(
+  pcs_quality_offsets,
+  function(offset_variable, quality_id) {
+
+    pcs_estimate(
+      data = pcs_quality_data,
+      perturbation_id = quality_id,
+      dimension_id = "Quality control",
+      quality_offset = offset_variable
+    )
+  }
+)
+
+pcs_quality_estimates <- map_dfr(
+  pcs_quality_results,
+  "estimates"
+)
+
+pcs_quality_summary <- map_dfr(
+  pcs_quality_results,
+  "summary"
+)
+
+knitr::kable(
+  pcs_quality_summary,
+  digits = 6
+)
+
+pcs_quality_estimates |>
+  select(
+    contrast,
+    perturbation,
+    estimate
+  ) |>
+  pivot_wider(
+    names_from = perturbation,
+    values_from = estimate
+  ) |>
+  knitr::kable(digits = 5)
+```
+
+## 10.4.3 Stability Across Dynamic Ratings
+
+```{r}
+pcs_quality_stability <- pcs_quality_estimates |>
+  filter(perturbation != "No dynamic quality") |>
+  group_by(contrast) |>
+  summarise(
+    specifications = n(),
+    minimum = min(estimate),
+    maximum = max(estimate),
+    range = maximum - minimum,
+    consistent_sign =
+      all(estimate > 0) |
+      all(estimate < 0),
+    significant = sum(p_Holm < 0.05),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_quality_stability,
+  digits = 5
+)
+```
+
+## 10.4.4 Quality-Control Visualization
+
+```{r}
+pcs_quality_estimates |>
+  mutate(
+    perturbation = factor(
+      perturbation,
+      levels = rev(names(pcs_quality_offsets))
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = estimate,
+      y = perturbation,
+      color = p_Holm < 0.05
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = lower,
+      xmax = upper
+    ),
+    orientation = "y",
+    width = 0.15
+  ) +
+  geom_point(size = 2.5) +
+  facet_wrap(
+    ~ contrast,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  scale_color_manual(
+    values = c(
+      "TRUE" = "#006B54",
+      "FALSE" = "#999999"
+    )
+  ) +
+  labs(
+    title = "Sensitivity to Team-Quality Adjustment",
+    subtitle = "Matched population and 14-day HAC intervals",
+    x = "Estimated contrast",
+    y = NULL,
+    color = "Holm significant"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## 10.4.5 Persistence
+
+```{r}
+saveRDS(
+  list(
+    estimates = pcs_quality_estimates,
+    summary = pcs_quality_summary,
+    stability = pcs_quality_stability
+  ),
+  file.path(
+    pcs_paths$output,
+    "checkpoints",
+    "10_quality_perturbations.rds"
+  )
+)
+
+gc()
+```
+
+# 10.5 Alternative Fatigue Definitions
+
+## 10.5.1 Matched Fatigue Population
+
+```{r}
+pcs_fatigue_data <- pcs_primary_data
+
+for (h in c(1, 3)) {
+
+  home_variable <- paste0(
+    "travel_fatigue_hl", h
+  )
+
+  away_variable <- paste0(
+    "opp_travel_fatigue_hl", h
+  )
+
+  pcs_fatigue_data[[paste0(home_variable, "_1000mi")]] <-
+    pcs_fatigue_data[[home_variable]] / 1000
+
+  pcs_fatigue_data[[paste0(away_variable, "_1000mi")]] <-
+    pcs_fatigue_data[[away_variable]] / 1000
+}
+
+pcs_fatigue_specifications <- setNames(
+  map(
+    1:3,
+    function(h) {
+      sub(
+        "hl2",
+        paste0("hl", h),
+        pcs_extended_features,
+        fixed = TRUE
+      )
+    }
+  ),
+  paste0("Half-life ", 1:3)
+)
+
+pcs_fatigue_required <- unique(
+  unlist(pcs_fatigue_specifications)
+)
+
+stopifnot(
+  all(
+    pcs_fatigue_required %in%
+      names(pcs_fatigue_data)
+  )
+)
+
+pcs_fatigue_data <- pcs_fatigue_data |>
+  drop_na(all_of(pcs_fatigue_required))
+
+tibble(
+  reference_games = nrow(pcs_primary_data),
+  matched_games = nrow(pcs_fatigue_data),
+  excluded_games =
+    nrow(pcs_primary_data) -
+    nrow(pcs_fatigue_data)
+) |>
+  knitr::kable()
+```
+
+## 10.5.2 Fatigue Perturbations
+
+```{r}
+pcs_fatigue_results <- imap(
+  pcs_fatigue_specifications,
+  function(features, fatigue_id) {
+
+    pcs_estimate(
+      data = pcs_fatigue_data,
+      perturbation_id = fatigue_id,
+      dimension_id = "Fatigue definition",
+      features = features
+    )
+  }
+)
+
+pcs_fatigue_estimates <- map_dfr(
+  pcs_fatigue_results,
+  "estimates"
+)
+
+pcs_fatigue_summary <- map_dfr(
+  pcs_fatigue_results,
+  "summary"
+)
+
+knitr::kable(
+  pcs_fatigue_summary,
+  digits = 6
+)
+
+pcs_fatigue_estimates |>
+  select(
+    contrast,
+    perturbation,
+    estimate
+  ) |>
+  pivot_wider(
+    names_from = perturbation,
+    values_from = estimate
+  ) |>
+  knitr::kable(digits = 5)
+```
+
+## 10.5.3 Fatigue Definition Stability
+
+```{r}
+pcs_fatigue_stability <- pcs_fatigue_estimates |>
+  group_by(contrast) |>
+  summarise(
+    specifications = n(),
+    minimum = min(estimate),
+    maximum = max(estimate),
+    range = maximum - minimum,
+    consistent_sign =
+      all(estimate > 0) |
+      all(estimate < 0),
+    significant = sum(p_Holm < 0.05),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_fatigue_stability,
+  digits = 5
+)
+```
+
+## 10.5.4 Fatigue Sensitivity Visualization
+
+```{r}
+pcs_fatigue_estimates |>
+  mutate(
+    half_life = as.integer(
+      sub("Half-life ", "", perturbation)
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = half_life,
+      y = estimate
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(color = "#5A5C5B") +
+  geom_errorbar(
+    aes(
+      ymin = lower,
+      ymax = upper
+    ),
+    width = 0.1,
+    color = "#006B54"
+  ) +
+  geom_point(
+    color = "#006B54",
+    size = 3
+  ) +
+  facet_wrap(
+    ~ contrast,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_x_continuous(
+    breaks = 1:3
+  ) +
+  labs(
+    title = "Sensitivity to Fatigue Half-Life",
+    subtitle = "Matched population and 14-day HAC intervals",
+    x = "Fatigue half-life (days)",
+    y = "Estimated contrast"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## 10.5.5 Persistence
+
+```{r}
+saveRDS(
+  list(
+    specifications = pcs_fatigue_specifications,
+    estimates = pcs_fatigue_estimates,
+    summary = pcs_fatigue_summary,
+    stability = pcs_fatigue_stability
+  ),
+  file.path(
+    pcs_paths$output,
+    "checkpoints",
+    "10_fatigue_perturbations.rds"
+  )
+)
+
+gc()
+```
+
+# 10.6 Consolidated Stability Analysis
+
+## 10.6.1 Fatigue Collinearity
+
+```{r}
+pcs_fatigue_collinearity <- map_dfr(
+  1:3,
+  function(h) {
+
+    home_b2b <- as.numeric(
+      pcs_fatigue_data$home_rest_category == "0 days"
+    )
+
+    away_b2b <- as.numeric(
+      pcs_fatigue_data$away_rest_category == "0 days"
+    )
+
+    home_fatigue <- pcs_fatigue_data[[
+      paste0("game_fatigue_hl", h)
+    ]]
+
+    away_fatigue <- pcs_fatigue_data[[
+      paste0("opp_game_fatigue_hl", h)
+    ]]
+
+    tibble(
+      half_life = h,
+      home_correlation = cor(
+        home_b2b,
+        home_fatigue
+      ),
+      away_correlation = cor(
+        away_b2b,
+        away_fatigue
+      ),
+      home_VIF = 1 / (
+        1 - home_correlation^2
+      ),
+      away_VIF = 1 / (
+        1 - away_correlation^2
+      )
+    )
+  }
+)
+
+knitr::kable(
+  pcs_fatigue_collinearity,
+  digits = 5
+)
+```
+
+## 10.6.2 Consolidated Perturbations
+
+```{r}
+pcs_all_estimates <- bind_rows(
+  pcs_reference$estimates,
+
+  pcs_exclusion_estimates |>
+    filter(perturbation != "Reference"),
+
+  pcs_loso_estimates |>
+    filter(
+      !perturbation %in%
+        c("Exclude 2012", "Exclude 2020")
+    ),
+
+  pcs_quality_estimates |>
+    filter(
+      !perturbation %in% c(
+        "No dynamic quality",
+        "E0 - Unadjusted ratings"
+      )
+    ),
+
+  pcs_fatigue_estimates |>
+    filter(perturbation != "Half-life 2")
+)
+
+pcs_all_estimates <- pcs_all_estimates |>
+  left_join(
+    pcs_reference$estimates |>
+      select(
+        contrast,
+        reference_estimate = estimate,
+        reference_significant = p_Holm
+      ) |>
+      mutate(
+        reference_significant =
+          reference_significant < 0.05
+      ),
+    by = "contrast"
+  ) |>
+  mutate(
+    estimate_change =
+      estimate - reference_estimate,
+
+    absolute_change =
+      abs(estimate_change),
+
+    sign_preserved =
+      sign(estimate) ==
+      sign(reference_estimate),
+
+    significance_preserved =
+      (p_Holm < 0.05) ==
+      reference_significant
+  )
+
+pcs_all_estimates |>
+  count(dimension, name = "contrasts") |>
+  knitr::kable()
+```
+
+## 10.6.3 Overall Contrast Stability
+
+```{r}
+pcs_contrast_stability <- pcs_all_estimates |>
+  filter(dimension != "Reference") |>
+  group_by(contrast) |>
+  summarise(
+    perturbations = n(),
+    reference = first(reference_estimate),
+    minimum = min(estimate),
+    maximum = max(estimate),
+    median_change = median(absolute_change),
+    maximum_change = max(absolute_change),
+    sign_agreement = mean(sign_preserved),
+    significance_agreement =
+      mean(significance_preserved),
+    significant = sum(p_Holm < 0.05),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_contrast_stability,
+  digits = 5
+)
+```
+
+## 10.6.4 Stability by Perturbation Dimension
+
+```{r}
+pcs_dimension_stability <- pcs_all_estimates |>
+  filter(dimension != "Reference") |>
+  group_by(dimension) |>
+  summarise(
+    specifications = n_distinct(perturbation),
+    contrasts = n(),
+    sign_agreement = mean(sign_preserved),
+    significance_agreement =
+      mean(significance_preserved),
+    median_absolute_change =
+      median(absolute_change),
+    maximum_absolute_change =
+      max(absolute_change),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_dimension_stability,
+  digits = 5
+)
+```
+
+## 10.6.5 Explanatory Contribution Stability
+
+```{r}
+pcs_all_summaries <- bind_rows(
+  pcs_exclusion_summary,
+
+  pcs_loso_summary |>
+    filter(
+      !perturbation %in%
+        c("Exclude 2012", "Exclude 2020")
+    ),
+
+  pcs_quality_summary |>
+    filter(
+      !perturbation %in% c(
+        "No dynamic quality",
+        "E0 - Unadjusted ratings"
+      )
+    ),
+
+  pcs_fatigue_summary |>
+    filter(perturbation != "Half-life 2")
+)
+
+pcs_explanatory_stability <- pcs_all_summaries |>
+  group_by(dimension) |>
+  summarise(
+    specifications = n(),
+    minimum_partial_R2 = min(partial_R2),
+    maximum_partial_R2 = max(partial_R2),
+    mean_partial_R2 = mean(partial_R2),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_explanatory_stability,
+  digits = 6
+)
+```
+
+## 10.6.6 Consolidated Stability Visualization
+
+```{r}
+pcs_all_estimates |>
+  filter(dimension != "Reference") |>
+  ggplot(
+    aes(
+      x = estimate,
+      y = dimension,
+      color = dimension
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_vline(
+    data = pcs_reference$estimates,
+    aes(xintercept = estimate),
+    color = "#006B54",
+    linetype = "dotted",
+    linewidth = 1
+  ) +
+  geom_point(
+    size = 2.5,
+    alpha = 0.7,
+    position = position_jitter(
+      width = 0,
+      height = 0.12,
+      seed = 534
+    )
+  ) +
+  facet_wrap(
+    ~ contrast,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  scale_color_manual(
+    values = c(
+      "Season exclusion" = "#006B54",
+      "Leave-one-season-out" = "#5A5C5B",
+      "Quality control" = "#6CC24A",
+      "Fatigue definition" = "#B8860B"
+    )
+  ) +
+  labs(
+    title = "Stability Across Analytical Perturbations",
+    subtitle = "Dotted green lines: reference estimates",
+    x = "Estimated contrast",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none")
+```
+
+## 10.6.7 Persistence
+
+```{r}
+saveRDS(
+  list(
+    collinearity = pcs_fatigue_collinearity,
+    estimates = pcs_all_estimates,
+    summaries = pcs_all_summaries,
+    contrast_stability = pcs_contrast_stability,
+    dimension_stability = pcs_dimension_stability,
+    explanatory_stability = pcs_explanatory_stability
+  ),
+  file.path(
+    pcs_paths$output,
+    "checkpoints",
+    "10_consolidated_stability.rds"
+  )
+)
+```
+
+# 10.7 PCS Synthesis
+
+## 10.7.1 Stability Summary
+
+```{r}
+pcs_stability_overview <- tibble(
+  metric = c(
+    "Distinct perturbations",
+    "Perturbed contrasts",
+    "Direction preserved",
+    "Significance decision preserved",
+    "Significance decision agreement",
+    "Minimum partial R-squared",
+    "Reference partial R-squared",
+    "Maximum partial R-squared"
+  ),
+  value = c(
+    n_distinct(
+      pcs_all_estimates$perturbation[
+        pcs_all_estimates$dimension != "Reference"
+      ]
+    ),
+
+    sum(pcs_all_estimates$dimension != "Reference"),
+
+    sum(
+      pcs_all_estimates$sign_preserved &
+        pcs_all_estimates$dimension != "Reference"
+    ),
+
+    sum(
+      pcs_all_estimates$significance_preserved &
+        pcs_all_estimates$dimension != "Reference"
+    ),
+
+    mean(
+      pcs_all_estimates$significance_preserved[
+        pcs_all_estimates$dimension != "Reference"
+      ]
+    ),
+
+    min(pcs_all_summaries$partial_R2),
+    pcs_reference$summary$partial_R2,
+    max(pcs_all_summaries$partial_R2)
+  )
+)
+
+knitr::kable(
+  pcs_stability_overview,
+  digits = 6
+)
+```
+
+## 10.7.2 Unstable Inference Decisions
+
+```{r}
+pcs_unstable_decisions <- pcs_all_estimates |>
+  filter(
+    dimension != "Reference",
+    !significance_preserved
+  ) |>
+  select(
+    dimension,
+    perturbation,
+    contrast,
+    reference_estimate,
+    estimate,
+    lower,
+    upper,
+    p_Holm
+  )
+
+knitr::kable(
+  pcs_unstable_decisions,
+  digits = 5
+)
+```
+
+## 10.7.3 Predictability Stability
+
+```{r}
+pcs_predictability_summary <-
+  pcs_existing_predictive$seasonal_ablation |>
+  group_by(algorithm) |>
+  summarise(
+    seasons = n(),
+    positive_scheduling =
+      sum(scheduling_gain > 0),
+    positive_workload =
+      sum(workload_gain > 0),
+    positive_combined =
+      sum(total_gain > 0),
+    minimum_gain = min(total_gain),
+    maximum_gain = max(total_gain),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pcs_predictability_summary,
+  digits = 6
+)
+
+pcs_existing_predictive$inference_sensitivity |>
+  knitr::kable(digits = 6)
+```
+
+## 10.7.4 PCS Evidence Inventory
+
+```{r}
+pcs_evidence <- tribble(
+  ~principle, ~analysis, ~evidence,
+
+  "Predictability",
+  "Temporal validation",
+  "Three algorithms and two validation seasons",
+
+  "Predictability",
+  "Feature ablation",
+  "Nine paired predictive comparisons",
+
+  "Predictability",
+  "Predictive loss inference",
+  "Holm-adjusted circular block bootstrap",
+
+  "Computability",
+  "Data architecture",
+  "Indexed SQLite and persisted analytical datasets",
+
+  "Computability",
+  "Model estimation",
+  "Sequential ratings and restricted tuning grids",
+
+  "Computability",
+  "Reproducibility",
+  "Saved models, functions and recovery checks",
+
+  "Stability",
+  "Season exclusions",
+  "Disrupted seasons and leave-one-season-out",
+
+  "Stability",
+  "Quality adjustment",
+  "Alternative dynamic rating histories",
+
+  "Stability",
+  "Feature definitions",
+  "One-, two- and three-day fatigue half-lives",
+
+  "Stability",
+  "Functional form",
+  "Linear, GAM, interaction and hierarchical models",
+
+  "Stability",
+  "Statistical inference",
+  "HAC bandwidth and bootstrap block sensitivity",
+
+  "Stability",
+  "Model class",
+  "Elastic Net, Random Forest and XGBoost"
+)
+
+knitr::kable(pcs_evidence)
+```
+
+## 10.7.5 PCS Stability Visualization
+
+```{r}
+pcs_contrast_stability |>
+  ggplot(
+    aes(
+      x = reference,
+      y = reorder(contrast, reference)
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = minimum,
+      xmax = maximum
+    ),
+    orientation = "y",
+    width = 0.15,
+    color = "#5A5C5B",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "#006B54",
+    size = 3.5
+  ) +
+  labs(
+    title = "PCS Perturbation Stability",
+    subtitle = "Reference estimates and ranges across 20 perturbations",
+    x = "Estimated contrast",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+# 10.8 Persistence and Validation
+
+## 10.8.1 Export Results
+
+```{r}
+pcs_tables <- list(
+  judgment_calls = pcs_judgment_calls,
+  quantities = pcs_quantities,
+  perturbation_inventory = pcs_perturbations,
+  reference_comparison = pcs_reference_comparison,
+  exclusion_estimates = pcs_exclusion_estimates,
+  exclusion_summary = pcs_exclusion_summary,
+  loso_estimates = pcs_loso_estimates,
+  loso_summary = pcs_loso_summary,
+  loso_stability = pcs_loso_stability,
+  quality_estimates = pcs_quality_estimates,
+  quality_summary = pcs_quality_summary,
+  quality_stability = pcs_quality_stability,
+  fatigue_estimates = pcs_fatigue_estimates,
+  fatigue_summary = pcs_fatigue_summary,
+  fatigue_stability = pcs_fatigue_stability,
+  fatigue_collinearity = pcs_fatigue_collinearity,
+  consolidated_estimates = pcs_all_estimates,
+  consolidated_summaries = pcs_all_summaries,
+  contrast_stability = pcs_contrast_stability,
+  dimension_stability = pcs_dimension_stability,
+  explanatory_stability = pcs_explanatory_stability,
+  stability_overview = pcs_stability_overview,
+  unstable_decisions = pcs_unstable_decisions,
+  predictability_summary = pcs_predictability_summary,
+  evidence_inventory = pcs_evidence
+)
+
+iwalk(pcs_tables, function(result_data, table_id) {
+
+  saveRDS(
+    result_data,
+    file.path(
+      pcs_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+  )
+
+  write_csv(
+    result_data,
+    file.path(
+      pcs_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+  )
+})
+
+saveRDS(
+  list(
+    estimate = pcs_estimate,
+    contrasts = pcs_contrasts,
+    extended_features = pcs_extended_features,
+    hac = pcs_hac,
+    contrast = pcs_contrast,
+    wald = pcs_wald
+  ),
+  file.path(
+    pcs_paths$output,
+    "functions",
+    "pcs_functions.rds"
+  )
+)
+```
+
+## 10.8.2 Export Validation
+
+```{r}
+pcs_export_checks <- imap_dfr(
+  pcs_tables,
+  function(result_data, table_id) {
+
+    rds_path <- file.path(
+      pcs_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+
+    csv_path <- file.path(
+      pcs_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+
+    tibble(
+      table = table_id,
+      rds_exists = file.exists(rds_path),
+      csv_exists = file.exists(csv_path),
+      identical = identical(
+        result_data,
+        readRDS(rds_path)
+      )
+    )
+  }
+)
+
+knitr::kable(pcs_export_checks)
+```
+
+## 10.8.3 Final Validation
+
+```{r}
+pcs_checkpoint_names <- c(
+  "10_data_perturbations.rds",
+  "10_quality_perturbations.rds",
+  "10_fatigue_perturbations.rds",
+  "10_consolidated_stability.rds"
+)
+
+pcs_perturbed_estimates <- pcs_all_estimates |>
+  filter(dimension != "Reference")
+
+pcs_final_checks <- tibble(
+  check = c(
+    "Initialization checks passed",
+    "Reference model recovered",
+    "Fifteen LOSO specifications",
+    "Three dynamic quality specifications",
+    "Three fatigue specifications",
+    "Twenty distinct perturbations",
+    "One hundred perturbed contrasts",
+    "No duplicated perturbation contrasts",
+    "Finite coefficient estimates",
+    "All result tables exported",
+    "All result tables restored identically",
+    "All checkpoints available",
+    "Reusable functions saved",
+    "Final test excluded"
+  ),
+  passed = c(
+    all(pcs_initial_checks$passed),
+
+    all(
+      pcs_reference_comparison$absolute_error < 1e-6
+    ),
+
+    n_distinct(
+      pcs_loso_estimates$perturbation
+    ) == 15,
+
+    n_distinct(
+      pcs_quality_estimates$perturbation[
+        pcs_quality_estimates$perturbation !=
+          "No dynamic quality"
+      ]
+    ) == 3,
+
+    n_distinct(
+      pcs_fatigue_estimates$perturbation
+    ) == 3,
+
+    n_distinct(
+      pcs_perturbed_estimates$perturbation
+    ) == 20,
+
+    nrow(pcs_perturbed_estimates) == 100,
+
+    !anyDuplicated(
+      pcs_perturbed_estimates[
+        c("perturbation", "contrast")
+      ]
+    ),
+
+    all(is.finite(
+      pcs_all_estimates$estimate
+    )),
+
+    all(pcs_export_checks$rds_exists) &&
+      all(pcs_export_checks$csv_exists),
+
+    all(pcs_export_checks$identical),
+
+    all(file.exists(
+      file.path(
+        pcs_paths$output,
+        "checkpoints",
+        pcs_checkpoint_names
+      )
+    )),
+
+    file.exists(
+      file.path(
+        pcs_paths$output,
+        "functions",
+        "pcs_functions.rds"
+      )
+    ),
+
+    all(pcs_data$season <= 2020)
+  )
+)
+
+knitr::kable(pcs_final_checks)
+
+stopifnot(all(pcs_final_checks$passed))
+```
+
+## 10.8.4 Phase Manifest
+
+```{r}
+pcs_manifest <- list(
+  phase = "10",
+  completed_at = Sys.time(),
+  training_seasons = 2006:2020,
+  validation_seasons = 2021:2022,
+  final_test_seasons = 2023:2025,
+  primary_games = nrow(pcs_primary_data),
+  primary_quality_model =
+    pcs_manifests$ratings$primary_quality_model,
+  primary_HAC_bandwidth = 14,
+  perturbations = n_distinct(
+    pcs_perturbed_estimates$perturbation
+  ),
+  perturbed_contrasts =
+    nrow(pcs_perturbed_estimates),
+  sign_agreement = mean(
+    pcs_perturbed_estimates$sign_preserved
+  ),
+  significance_agreement = mean(
+    pcs_perturbed_estimates$significance_preserved
+  ),
+  exported_tables = names(pcs_tables),
+  checkpoints = pcs_checkpoint_names,
+  validation = pcs_final_checks
+)
+
+saveRDS(
+  pcs_manifest,
+  file.path(
+    pcs_paths$output,
+    "pcs_manifest.rds"
+  )
+)
+
+tibble(
+  metric = c(
+    "Training games",
+    "Distinct perturbations",
+    "Perturbed contrasts",
+    "Sign agreement",
+    "Significance agreement",
+    "Exported tables",
+    "Validation checks passed"
+  ),
+  value = c(
+    pcs_manifest$primary_games,
+    pcs_manifest$perturbations,
+    pcs_manifest$perturbed_contrasts,
+    pcs_manifest$sign_agreement,
+    pcs_manifest$significance_agreement,
+    length(pcs_tables),
+    sum(pcs_final_checks$passed)
+  )
+) |>
+  knitr::kable()
+
+gc()
+```

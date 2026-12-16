@@ -1,0 +1,1766 @@
+---
+title: "09 - Predictive Modeling"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+# 9.1 Initialization
+
+```{r}
+library(tidyverse)
+library(here)
+library(glmnet)
+library(ranger)
+library(xgboost)
+
+set.seed(534)
+
+predictive_paths <- list(
+  data = here("data", "processed", "nba"),
+  reference = here("data", "processed", "reference"),
+  ratings = here("results", "nba", "ratings"),
+  scheduling = here("results", "nba", "scheduling"),
+  output = here("results", "nba", "predictive")
+)
+
+for (folder in c("models", "tables", "checkpoints", "functions")) {
+  dir.create(
+    file.path(predictive_paths$output, folder),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+```
+
+## 9.1.1 Recover Analytical Objects
+
+```{r}
+predictive_population <- readRDS(
+  file.path(
+    predictive_paths$scheduling,
+    "checkpoints",
+    "07_analysis_population.rds"
+  )
+)
+
+predictive_schedule_manifest <- readRDS(
+  file.path(
+    predictive_paths$scheduling,
+    "scheduling_manifest.rds"
+  )
+)
+
+predictive_rating_manifest <- readRDS(
+  file.path(
+    predictive_paths$ratings,
+    "ratings_manifest.rds"
+  )
+)
+
+predictive_feature_groups <- readRDS(
+  file.path(
+    predictive_paths$scheduling,
+    "models",
+    "scheduling_feature_groups.rds"
+  )
+)
+```
+
+## 9.1.2 Object Inventory
+
+```{r}
+tibble(
+  object = names(predictive_population),
+  class = map_chr(
+    predictive_population,
+    ~ paste(class(.x), collapse = ", ")
+  ),
+  rows = map_int(
+    predictive_population,
+    ~ if (is.data.frame(.x)) nrow(.x) else NA_integer_
+  ),
+  columns = map_int(
+    predictive_population,
+    ~ if (is.data.frame(.x)) ncol(.x) else NA_integer_
+  )
+)
+
+names(predictive_schedule_manifest)
+
+names(predictive_rating_manifest)
+
+predictive_feature_groups
+
+gc()
+```
+
+# 9.2 Feature Groups and Temporal Design
+
+## 9.2.1 Feature Specifications
+
+```{r}
+predictive_quality_features <- c(
+  "quality_difference",
+  "adaptive_home_advantage"
+)
+
+predictive_schedule_features <- unlist(
+  predictive_feature_groups[
+    c(
+      "Recovery",
+      "Congestion",
+      "Travel",
+      "Circadian",
+      "Dynamic_fatigue"
+    )
+  ],
+  use.names = FALSE
+)
+
+predictive_workload_features <- unlist(
+  predictive_feature_groups[
+    c("Player_workload", "Rotation")
+  ],
+  use.names = FALSE
+)
+
+predictive_specifications <- list(
+  M0 = predictive_quality_features,
+  M1 = c(
+    predictive_quality_features,
+    predictive_schedule_features
+  ),
+  M2 = c(
+    predictive_quality_features,
+    predictive_schedule_features,
+    predictive_workload_features
+  )
+)
+
+predictive_feature_summary <- tibble(
+  specification = names(predictive_specifications),
+  predictors = lengths(predictive_specifications),
+  description = c(
+    "Dynamic team quality",
+    "Quality + scheduling",
+    "Quality + scheduling + workload"
+  )
+)
+
+knitr::kable(predictive_feature_summary)
+```
+
+## 9.2.2 Matched Analytical Population
+
+```{r}
+predictive_required_columns <- unique(c(
+  "game_id",
+  "game_date",
+  "season",
+  "partition",
+  "point_margin",
+  predictive_specifications$M2
+))
+
+stopifnot(
+  all(
+    predictive_required_columns %in%
+      names(predictive_population$analysis_data)
+  )
+)
+
+predictive_data <- predictive_population$analysis_data |>
+  select(all_of(predictive_required_columns)) |>
+  filter(season <= 2022) |>
+  drop_na() |>
+  arrange(game_date, game_id)
+
+predictive_train <- predictive_data |>
+  filter(season %in% 2006:2020)
+
+predictive_validation <- predictive_data |>
+  filter(season %in% 2021:2022)
+
+predictive_population_summary <- predictive_data |>
+  group_by(partition) |>
+  summarise(
+    games = n(),
+    first_season = min(season),
+    last_season = max(season),
+    mean_margin = mean(point_margin),
+    margin_sd = sd(point_margin),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  predictive_population_summary,
+  digits = 4
+)
+```
+
+## 9.2.3 Expanding-Window Temporal Folds
+
+```{r}
+predictive_fold_years <- tibble(
+  fold = 1:4,
+  training_end = c(2012, 2014, 2016, 2018),
+  validation_start = c(2013, 2015, 2017, 2019),
+  validation_end = c(2014, 2016, 2018, 2020)
+)
+
+predictive_folds <- map(
+  seq_len(nrow(predictive_fold_years)),
+  function(i) {
+    list(
+      train = which(
+        predictive_train$season <=
+          predictive_fold_years$training_end[i]
+      ),
+      validation = which(
+        predictive_train$season >=
+          predictive_fold_years$validation_start[i] &
+        predictive_train$season <=
+          predictive_fold_years$validation_end[i]
+      )
+    )
+  }
+)
+
+predictive_fold_summary <- predictive_fold_years |>
+  mutate(
+    training_games = map_int(
+      predictive_folds,
+      ~ length(.x$train)
+    ),
+    validation_games = map_int(
+      predictive_folds,
+      ~ length(.x$validation)
+    )
+  )
+
+knitr::kable(predictive_fold_summary)
+```
+
+## 9.2.4 Population Validation
+
+```{r}
+predictive_checks <- tibble(
+  check = c(
+    "Unique games",
+    "Complete predictors",
+    "Finite numerical values",
+    "Separated temporal partitions",
+    "Final test excluded",
+    "Nested feature specifications",
+    "Chronological tuning folds"
+  ),
+  passed = c(
+    !anyDuplicated(predictive_data$game_id),
+
+    all(complete.cases(predictive_data)),
+
+    all(vapply(
+      select(predictive_data, where(is.numeric)),
+      function(x) all(is.finite(x)),
+      logical(1)
+    )),
+
+    max(predictive_train$season) <
+      min(predictive_validation$season),
+
+    all(predictive_data$season <= 2022),
+
+    all(predictive_specifications$M0 %in%
+          predictive_specifications$M1) &&
+      all(predictive_specifications$M1 %in%
+            predictive_specifications$M2),
+
+    all(map_lgl(
+      predictive_folds,
+      function(fold) {
+        max(predictive_train$season[fold$train]) <
+          min(predictive_train$season[fold$validation])
+      }
+    ))
+  )
+)
+
+knitr::kable(predictive_checks)
+
+stopifnot(all(predictive_checks$passed))
+```
+
+# 9.3 Elastic Net
+
+## 9.3.1 Design Matrices and Evaluation Functions
+
+```{r}
+predictive_metrics <- function(actual, predicted) {
+  tibble(
+    RMSE = sqrt(mean((actual - predicted)^2)),
+    MAE = mean(abs(actual - predicted)),
+    R_squared = 1 -
+      sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2),
+    Bias = mean(predicted - actual)
+  )
+}
+
+predictive_matrices <- imap(
+  predictive_specifications,
+  function(features, specification) {
+    formula <- reformulate(features)
+
+    list(
+      train = model.matrix(
+        formula,
+        data = predictive_train
+      )[, -1, drop = FALSE],
+
+      validation = model.matrix(
+        formula,
+        data = predictive_validation
+      )[, -1, drop = FALSE]
+    )
+  }
+)
+
+predictive_y_train <- predictive_train$point_margin
+predictive_y_validation <- predictive_validation$point_margin
+
+stopifnot(
+  all(map_lgl(
+    predictive_matrices,
+    ~ identical(
+      colnames(.x$train),
+      colnames(.x$validation)
+    )
+  ))
+)
+
+tibble(
+  specification = names(predictive_matrices),
+  training_games = nrow(predictive_train),
+  validation_games = nrow(predictive_validation),
+  design_columns = map_int(
+    predictive_matrices,
+    ~ ncol(.x$train)
+  )
+) |>
+  knitr::kable()
+```
+
+## 9.3.2 Temporal Hyperparameter Tuning
+
+```{r}
+elastic_alpha <- c(0, 0.25, 0.5, 0.75, 1)
+
+elastic_lambda <- 10^seq(
+  1, -4,
+  length.out = 50
+)
+
+elastic_tune <- function(x, y, folds) {
+
+  map_dfr(elastic_alpha, function(a) {
+
+    fold_losses <- map_dfr(
+      seq_along(folds),
+      function(i) {
+
+        split_idx <- folds[[i]]
+
+        fit <- glmnet(
+          x[split_idx$train, , drop = FALSE],
+          y[split_idx$train],
+          alpha = a,
+          lambda = elastic_lambda,
+          standardize = TRUE
+        )
+
+        predictions <- predict(
+          fit,
+          newx = x[split_idx$validation, , drop = FALSE],
+          s = elastic_lambda
+        )
+
+        errors <- sweep(
+          predictions,
+          1,
+          y[split_idx$validation],
+          "-"
+        )
+
+        tibble(
+          fold = i,
+          alpha = a,
+          lambda = elastic_lambda,
+          SSE = colSums(errors^2),
+          games = length(split_idx$validation)
+        )
+      }
+    )
+
+    fold_losses |>
+      group_by(alpha, lambda) |>
+      summarise(
+        CV_RMSE = sqrt(sum(SSE) / sum(games)),
+        .groups = "drop"
+      )
+  })
+}
+
+elastic_tuning <- imap_dfr(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    elastic_tune(
+      matrices$train,
+      predictive_y_train,
+      predictive_folds
+    ) |>
+      mutate(specification = specification)
+  }
+)
+
+elastic_selected <- elastic_tuning |>
+  group_by(specification) |>
+  slice_min(CV_RMSE, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+knitr::kable(elastic_selected, digits = 6)
+```
+
+## 9.3.3 Final Training and Validation
+
+```{r}
+elastic_models <- imap(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    parameters <- elastic_selected |>
+      filter(.data$specification == .env$specification)
+
+    glmnet(
+      matrices$train,
+      predictive_y_train,
+      alpha = parameters$alpha,
+      lambda = elastic_lambda,
+      standardize = TRUE
+    )
+  }
+)
+
+elastic_predictions <- imap(
+  elastic_models,
+  function(fit, specification) {
+
+    selected_lambda <- elastic_selected |>
+      filter(.data$specification == .env$specification) |>
+      pull(lambda)
+
+    as.numeric(predict(
+      fit,
+      newx = predictive_matrices[[specification]]$validation,
+      s = selected_lambda
+    ))
+  }
+)
+
+elastic_performance <- imap_dfr(
+  elastic_predictions,
+  function(predictions, specification) {
+
+    predictive_metrics(
+      predictive_y_validation,
+      predictions
+    ) |>
+      mutate(
+        algorithm = "Elastic Net",
+        specification = specification,
+        .before = 1
+      )
+  }
+)
+
+knitr::kable(elastic_performance, digits = 6)
+```
+
+## 9.3.4 Incremental Predictive Contribution
+
+```{r}
+elastic_comparison <- elastic_performance |>
+  mutate(
+    RMSE_reduction =
+      RMSE[specification == "M0"] - RMSE,
+
+    MSE_reduction =
+      RMSE[specification == "M0"]^2 - RMSE^2
+  )
+
+knitr::kable(elastic_comparison, digits = 6)
+
+elastic_coefficients <- imap_dfr(
+  elastic_models,
+  function(fit, specification) {
+
+    selected_lambda <- elastic_selected |>
+      filter(.data$specification == .env$specification) |>
+      pull(lambda)
+
+    coefficients <- as.matrix(
+      coef(fit, s = selected_lambda)
+    )
+
+    tibble(
+      specification = specification,
+      feature = rownames(coefficients),
+      coefficient = as.numeric(coefficients)
+    )
+  }
+)
+
+elastic_coefficients |>
+  filter(feature != "(Intercept)") |>
+  group_by(specification) |>
+  summarise(
+    coefficients = n(),
+    retained = sum(abs(coefficient) > 1e-8),
+    excluded = sum(abs(coefficient) <= 1e-8),
+    .groups = "drop"
+  ) |>
+  knitr::kable()
+```
+
+## 9.3.5 Persistence
+
+```{r}
+saveRDS(
+  list(
+    models = elastic_models,
+    tuning = elastic_tuning,
+    selected = elastic_selected,
+    predictions = elastic_predictions,
+    performance = elastic_performance,
+    comparison = elastic_comparison,
+    coefficients = elastic_coefficients
+  ),
+  file.path(
+    predictive_paths$output,
+    "checkpoints",
+    "09_elastic_net.rds"
+  )
+)
+```
+
+# 9.4 Random Forest
+
+## 9.4.1 Temporal Hyperparameter Tuning
+
+```{r}
+forest_grid <- expand_grid(
+  mtry_fraction = c(0.5, 1),
+  min_node_size = c(25, 75)
+)
+
+forest_fit <- function(x, y, fraction, node_size) {
+  ranger(
+    x = x,
+    y = y,
+    num.trees = 200,
+    mtry = max(1L, floor(ncol(x) * fraction)),
+    min.node.size = node_size,
+    num.threads = 2,
+    seed = 534
+  )
+}
+
+forest_tune <- function(x, y, folds) {
+
+  map_dfr(seq_len(nrow(forest_grid)), function(j) {
+
+    parameters <- forest_grid[j, ]
+
+    fold_losses <- map_dfr(folds, function(split_idx) {
+
+      fit <- forest_fit(
+        x[split_idx$train, , drop = FALSE],
+        y[split_idx$train],
+        parameters$mtry_fraction,
+        parameters$min_node_size
+      )
+
+      predictions <- predict(
+        fit,
+        data = x[split_idx$validation, , drop = FALSE],
+        num.threads = 2
+      )$predictions
+
+      tibble(
+        SSE = sum(
+          (y[split_idx$validation] - predictions)^2
+        ),
+        games = length(split_idx$validation)
+      )
+    })
+
+    parameters |>
+      mutate(
+        CV_RMSE = sqrt(
+          sum(fold_losses$SSE) /
+          sum(fold_losses$games)
+        )
+      )
+  })
+}
+
+forest_tuning <- imap_dfr(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    forest_tune(
+      matrices$train,
+      predictive_y_train,
+      predictive_folds
+    ) |>
+      mutate(specification = specification)
+  }
+)
+
+forest_selected <- forest_tuning |>
+  group_by(specification) |>
+  slice_min(CV_RMSE, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+knitr::kable(forest_selected, digits = 6)
+```
+
+## 9.4.2 Final Training and Validation
+
+```{r}
+forest_models <- imap(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    parameters <- forest_selected |>
+      filter(.data$specification == .env$specification)
+
+    forest_fit(
+      matrices$train,
+      predictive_y_train,
+      parameters$mtry_fraction,
+      parameters$min_node_size
+    )
+  }
+)
+
+forest_predictions <- imap(
+  forest_models,
+  function(fit, specification) {
+
+    predict(
+      fit,
+      data = predictive_matrices[[specification]]$validation,
+      num.threads = 2
+    )$predictions
+  }
+)
+
+forest_performance <- imap_dfr(
+  forest_predictions,
+  function(predictions, specification) {
+
+    predictive_metrics(
+      predictive_y_validation,
+      predictions
+    ) |>
+      mutate(
+        algorithm = "Random Forest",
+        specification = specification,
+        .before = 1
+      )
+  }
+)
+
+knitr::kable(forest_performance, digits = 6)
+```
+
+## 9.4.3 Incremental Predictive Contribution
+
+```{r}
+forest_comparison <- forest_performance |>
+  mutate(
+    RMSE_reduction =
+      RMSE[specification == "M0"] - RMSE,
+
+    MSE_reduction =
+      RMSE[specification == "M0"]^2 - RMSE^2
+  )
+
+knitr::kable(forest_comparison, digits = 6)
+```
+
+## 9.4.4 Persistence
+
+```{r}
+saveRDS(
+  list(
+    models = forest_models,
+    tuning = forest_tuning,
+    selected = forest_selected,
+    predictions = forest_predictions,
+    performance = forest_performance,
+    comparison = forest_comparison
+  ),
+  file.path(
+    predictive_paths$output,
+    "checkpoints",
+    "09_random_forest.rds"
+  )
+)
+
+gc()
+```
+
+# 9.5 XGBoost
+
+## 9.5.1 Temporal Hyperparameter Tuning
+
+```{r}
+boost_grid <- expand_grid(
+  max_depth = c(2, 4),
+  nrounds = c(100, 200)
+)
+
+boost_fit <- function(x, y, depth, rounds) {
+
+  set.seed(534)
+
+  xgb.train(
+    params = list(
+      objective = "reg:squarederror",
+      eval_metric = "rmse",
+      max_depth = depth,
+      eta = 0.05,
+      min_child_weight = 20,
+      subsample = 0.8,
+      colsample_bytree = 1,
+      tree_method = "hist",
+      nthread = 2
+    ),
+    data = xgb.DMatrix(
+      data = x,
+      label = y,
+      nthread = 2
+    ),
+    nrounds = rounds,
+    verbose = 0
+  )
+}
+
+boost_tune <- function(x, y, folds) {
+
+  map_dfr(seq_len(nrow(boost_grid)), function(j) {
+
+    parameters <- boost_grid[j, ]
+
+    fold_losses <- map_dfr(folds, function(split_idx) {
+
+      fit <- boost_fit(
+        x[split_idx$train, , drop = FALSE],
+        y[split_idx$train],
+        parameters$max_depth,
+        parameters$nrounds
+      )
+
+      predictions <- predict(
+        fit,
+        xgb.DMatrix(
+          x[split_idx$validation, , drop = FALSE],
+          nthread = 2
+        )
+      )
+
+      tibble(
+        SSE = sum(
+          (y[split_idx$validation] - predictions)^2
+        ),
+        games = length(split_idx$validation)
+      )
+    })
+
+    parameters |>
+      mutate(
+        CV_RMSE = sqrt(
+          sum(fold_losses$SSE) /
+          sum(fold_losses$games)
+        )
+      )
+  })
+}
+
+boost_tuning <- imap_dfr(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    message("Tuning XGBoost: ", specification)
+
+    boost_tune(
+      matrices$train,
+      predictive_y_train,
+      predictive_folds
+    ) |>
+      mutate(specification = specification)
+  }
+)
+
+boost_selected <- boost_tuning |>
+  group_by(specification) |>
+  slice_min(CV_RMSE, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+knitr::kable(boost_selected, digits = 6)
+```
+
+## 9.5.2 Final Training and Validation
+
+```{r}
+boost_models <- imap(
+  predictive_matrices,
+  function(matrices, specification) {
+
+    parameters <- boost_selected |>
+      filter(.data$specification == .env$specification)
+
+    boost_fit(
+      matrices$train,
+      predictive_y_train,
+      parameters$max_depth,
+      parameters$nrounds
+    )
+  }
+)
+
+boost_predictions <- imap(
+  boost_models,
+  function(fit, specification) {
+
+    predict(
+      fit,
+      xgb.DMatrix(
+        predictive_matrices[[specification]]$validation,
+        nthread = 2
+      )
+    )
+  }
+)
+
+boost_performance <- imap_dfr(
+  boost_predictions,
+  function(predictions, specification) {
+
+    predictive_metrics(
+      predictive_y_validation,
+      predictions
+    ) |>
+      mutate(
+        algorithm = "XGBoost",
+        specification = specification,
+        .before = 1
+      )
+  }
+)
+
+knitr::kable(boost_performance, digits = 6)
+```
+
+## 9.5.3 Incremental Predictive Contribution
+
+```{r}
+boost_comparison <- boost_performance |>
+  mutate(
+    RMSE_reduction =
+      RMSE[specification == "M0"] - RMSE,
+
+    MSE_reduction =
+      RMSE[specification == "M0"]^2 - RMSE^2
+  )
+
+knitr::kable(boost_comparison, digits = 6)
+```
+
+## 9.5.4 Persistence
+
+```{r}
+iwalk(
+  boost_models,
+  function(fit, specification) {
+
+    xgb.save(
+      fit,
+      file.path(
+        predictive_paths$output,
+        "models",
+        paste0("xgboost_", specification, ".ubj")
+      )
+    )
+  }
+)
+
+saveRDS(
+  list(
+    tuning = boost_tuning,
+    selected = boost_selected,
+    predictions = boost_predictions,
+    performance = boost_performance,
+    comparison = boost_comparison
+  ),
+  file.path(
+    predictive_paths$output,
+    "checkpoints",
+    "09_xgboost.rds"
+  )
+)
+
+gc()
+```
+
+# 9.6 Consolidated Predictive Evaluation
+
+## 9.6.1 Algorithm Comparison
+
+```{r}
+predictive_performance <- bind_rows(
+  elastic_performance,
+  forest_performance,
+  boost_performance
+)
+
+predictive_performance |>
+  arrange(RMSE) |>
+  knitr::kable(digits = 6)
+
+predictive_ablation <- predictive_performance |>
+  select(algorithm, specification, RMSE) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = RMSE
+  ) |>
+  mutate(
+    scheduling_gain = M0 - M1,
+    workload_gain = M1 - M2,
+    total_gain = M0 - M2,
+    percentage_gain = 100 * total_gain / M0
+  )
+
+knitr::kable(predictive_ablation, digits = 6)
+```
+
+## 9.6.2 Matched Predictions
+
+```{r}
+predictive_prediction_sets <- list(
+  Elastic_Net = elastic_predictions,
+  Random_Forest = forest_predictions,
+  XGBoost = boost_predictions
+)
+
+predictive_game_results <- imap_dfr(
+  predictive_prediction_sets,
+  function(prediction_set, algorithm_id) {
+
+    imap_dfr(
+      prediction_set,
+      function(predicted_values, specification_id) {
+
+        tibble(
+          game_id = predictive_validation$game_id,
+          game_date = predictive_validation$game_date,
+          season = predictive_validation$season,
+          algorithm = algorithm_id,
+          specification = specification_id,
+          actual = predictive_y_validation,
+          predicted = predicted_values,
+          error = predicted - actual,
+          squared_error = error^2,
+          absolute_error = abs(error)
+        )
+    })
+  }
+)
+
+predictive_game_results |>
+  group_by(algorithm, specification) |>
+  summarise(
+    games = n(),
+    unique_games = n_distinct(game_id),
+    RMSE = sqrt(mean(squared_error)),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 6)
+```
+
+## 9.6.3 Seasonal Stability
+
+```{r}
+predictive_seasonal_performance <- predictive_game_results |>
+  group_by(algorithm, specification, season) |>
+  summarise(
+    games = n(),
+    RMSE = sqrt(mean(squared_error)),
+    MAE = mean(absolute_error),
+    Bias = mean(error),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  predictive_seasonal_performance,
+  digits = 5
+)
+
+predictive_seasonal_ablation <-
+  predictive_seasonal_performance |>
+  select(algorithm, season, specification, RMSE) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = RMSE
+  ) |>
+  mutate(
+    scheduling_gain = M0 - M1,
+    workload_gain = M1 - M2,
+    total_gain = M0 - M2
+  )
+
+knitr::kable(
+  predictive_seasonal_ablation,
+  digits = 6
+)
+```
+
+## 9.6.4 Predictive Performance Visualization
+
+```{r}
+ggplot(
+  predictive_performance,
+  aes(
+    x = specification,
+    y = RMSE,
+    color = algorithm,
+    group = algorithm
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Elastic Net" = "#006B54",
+      "Random Forest" = "#5A5C5B",
+      "XGBoost" = "#6CC24A"
+    )
+  ) +
+  labs(
+    title = "Incremental Predictive Value of Scheduling",
+    x = "Feature Specification",
+    y = "Validation RMSE",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+## 9.6.5 Seasonal Contribution Visualization
+
+```{r}
+predictive_seasonal_ablation |>
+  ggplot(
+    aes(
+      x = algorithm,
+      y = total_gain,
+      fill = factor(season)
+    )
+  ) +
+  geom_col(position = "dodge") +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed"
+  ) +
+  scale_fill_manual(
+    values = c("#006B54", "#6CC24A")
+  ) +
+  labs(
+    title = "Seasonal Stability of Predictive Improvements",
+    x = NULL,
+    y = "RMSE Reduction: M0 - M2",
+    fill = "Season"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+# 9.7 Paired Predictive Loss Inference
+
+## 9.7.1 Paired Loss Differentials
+
+```{r}
+predictive_paired_losses <- predictive_game_results |>
+  select(
+    game_id,
+    game_date,
+    season,
+    algorithm,
+    specification,
+    squared_error
+  ) |>
+  pivot_wider(
+    names_from = specification,
+    values_from = squared_error
+  ) |>
+  mutate(
+    Scheduling = M0 - M1,
+    Workload = M1 - M2,
+    Combined = M0 - M2
+  ) |>
+  select(
+    game_id,
+    game_date,
+    season,
+    algorithm,
+    Scheduling,
+    Workload,
+    Combined
+  ) |>
+  pivot_longer(
+    cols = c(Scheduling, Workload, Combined),
+    names_to = "comparison",
+    values_to = "loss_difference"
+  )
+
+predictive_paired_losses |>
+  group_by(algorithm, comparison) |>
+  summarise(
+    games = n(),
+    MSE_reduction = mean(loss_difference),
+    SD = sd(loss_difference),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 6)
+```
+
+## 9.7.2 Calendar Block Bootstrap
+
+```{r}
+predictive_block_bootstrap <- function(
+    data,
+    block_length = 14,
+    repetitions = 4999,
+    seed = 534) {
+
+  set.seed(seed)
+
+  observed <- mean(data$loss_difference)
+
+  daily <- data |>
+    mutate(game_date = as.Date(game_date)) |>
+    group_by(season, game_date) |>
+    summarise(
+      loss_sum = sum(loss_difference),
+      games = n(),
+      .groups = "drop"
+    )
+
+  season_data <- split(daily, daily$season)
+
+  season_data <- map(season_data, function(d) {
+
+    tibble(
+      game_date = seq(
+        min(d$game_date),
+        max(d$game_date),
+        by = "day"
+      )
+    ) |>
+      left_join(
+        select(d, -season),
+        by = "game_date"
+      ) |>
+      mutate(
+        loss_sum = replace_na(loss_sum, 0),
+        games = replace_na(games, 0)
+      )
+  })
+
+  bootstrap_totals <- map(season_data, function(d) {
+
+    n_days <- nrow(d)
+    n_blocks <- ceiling(n_days / block_length)
+
+    replicate(repetitions, {
+
+      starts <- sample.int(
+        n_days,
+        n_blocks,
+        replace = TRUE
+      )
+
+      indices <- as.vector(
+        outer(
+          0:(block_length - 1),
+          starts - 1,
+          "+"
+        )
+      )
+
+      indices <- (indices %% n_days) + 1
+      indices <- indices[seq_len(n_days)]
+
+      c(
+        loss = sum(d$loss_sum[indices]),
+        games = sum(d$games[indices])
+      )
+    })
+  })
+
+  totals <- Reduce("+", bootstrap_totals)
+
+  bootstrap_estimates <- totals[1, ] / totals[2, ]
+
+  stopifnot(all(is.finite(bootstrap_estimates)))
+
+  centered <- bootstrap_estimates - observed
+
+  interval <- quantile(
+    bootstrap_estimates,
+    c(0.025, 0.975),
+    names = FALSE
+  )
+
+  tibble(
+    block_length = block_length,
+    repetitions = repetitions,
+    MSE_reduction = observed,
+    bootstrap_SE = sd(bootstrap_estimates),
+    lower = interval[1],
+    upper = interval[2],
+    p_value = (
+      1 + sum(abs(centered) >= abs(observed))
+    ) / (repetitions + 1)
+  )
+}
+```
+
+## 9.7.3 Bootstrap Inference
+
+```{r}
+predictive_loss_groups <- predictive_paired_losses |>
+  group_by(algorithm, comparison) |>
+  group_split()
+
+predictive_bootstrap_results <- map_dfr(
+  c(7, 14, 28),
+  function(b) {
+
+    map_dfr(predictive_loss_groups, function(d) {
+
+      predictive_block_bootstrap(
+        data = d,
+        block_length = b,
+        repetitions = 4999
+      ) |>
+        mutate(
+          algorithm = first(d$algorithm),
+          comparison = first(d$comparison),
+          .before = 1
+        )
+    })
+  }
+) |>
+  group_by(block_length) |>
+  mutate(
+    adjusted_p = p.adjust(
+      p_value,
+      method = "holm"
+    ),
+    significant = adjusted_p < 0.05
+  ) |>
+  ungroup()
+
+predictive_primary_inference <-
+  predictive_bootstrap_results |>
+  filter(block_length == 14)
+
+knitr::kable(
+  predictive_primary_inference,
+  digits = 6
+)
+```
+
+## 9.7.4 Block-Length Sensitivity
+
+```{r}
+predictive_inference_sensitivity <-
+  predictive_bootstrap_results |>
+  select(
+    algorithm,
+    comparison,
+    block_length,
+    adjusted_p
+  ) |>
+  pivot_wider(
+    names_from = block_length,
+    values_from = adjusted_p,
+    names_prefix = "days_"
+  ) |>
+  mutate(
+    significant_all =
+      days_7 < 0.05 &
+      days_14 < 0.05 &
+      days_28 < 0.05
+  )
+
+knitr::kable(
+  predictive_inference_sensitivity,
+  digits = 6
+)
+```
+
+## 9.7.5 Predictive Loss Confidence Intervals
+
+```{r}
+predictive_primary_inference |>
+  ggplot(
+    aes(
+      x = MSE_reduction,
+      y = comparison,
+      color = significant
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = lower,
+      xmax = upper
+    ),
+    orientation = "y",
+    width = 0.15
+  ) +
+  geom_point(size = 3) +
+  facet_wrap(
+    ~ algorithm,
+    ncol = 1
+  ) +
+  scale_color_manual(
+    values = c(
+      "TRUE" = "#006B54",
+      "FALSE" = "#999999"
+    )
+  ) +
+  labs(
+    title = "Incremental Predictive Loss Reduction",
+    subtitle = "14-day circular block bootstrap",
+    x = "Mean Squared Error Reduction",
+    y = NULL,
+    color = "Holm Significant"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+## 9.7.6 Persistence
+
+```{r}
+saveRDS(
+  list(
+    paired_losses = predictive_paired_losses,
+    bootstrap_results = predictive_bootstrap_results,
+    primary_inference = predictive_primary_inference,
+    sensitivity = predictive_inference_sensitivity
+  ),
+  file.path(
+    predictive_paths$output,
+    "checkpoints",
+    "09_predictive_inference.rds"
+  )
+)
+```
+
+# 9.8 Final Persistence and Validation
+
+## 9.8.1 Export Results
+
+```{r}
+predictive_tables <- list(
+  feature_summary = predictive_feature_summary,
+  population = predictive_population_summary,
+  temporal_folds = predictive_fold_summary,
+  elastic_tuning = elastic_tuning,
+  elastic_selected = elastic_selected,
+  elastic_coefficients = elastic_coefficients,
+  forest_tuning = forest_tuning,
+  forest_selected = forest_selected,
+  boost_tuning = boost_tuning,
+  boost_selected = boost_selected,
+  performance = predictive_performance,
+  ablation = predictive_ablation,
+  seasonal_performance = predictive_seasonal_performance,
+  seasonal_ablation = predictive_seasonal_ablation,
+  bootstrap_inference = predictive_bootstrap_results,
+  primary_inference = predictive_primary_inference,
+  inference_sensitivity = predictive_inference_sensitivity
+)
+
+iwalk(predictive_tables, function(result_data, table_id) {
+
+  saveRDS(
+    result_data,
+    file.path(
+      predictive_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+  )
+
+  write_csv(
+    result_data,
+    file.path(
+      predictive_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+  )
+})
+```
+
+## 9.8.2 Save Models and Specifications
+
+```{r}
+predictive_model_bundle <- list(
+  elastic = elastic_models,
+  forest = forest_models,
+  boost_files = setNames(
+    paste0("xgboost_", names(boost_models), ".ubj"),
+    names(boost_models)
+  ),
+  elastic_parameters = elastic_selected,
+  forest_parameters = forest_selected,
+  boost_parameters = boost_selected
+)
+
+saveRDS(
+  predictive_model_bundle,
+  file.path(
+    predictive_paths$output,
+    "models",
+    "predictive_models.rds"
+  )
+)
+
+predictive_design <- list(
+  specifications = predictive_specifications,
+  columns = map(
+    predictive_matrices,
+    ~ colnames(.x$train)
+  ),
+  factor_levels = lapply(
+    predictive_train[
+      vapply(
+        predictive_train,
+        is.factor,
+        logical(1)
+      )
+    ],
+    levels
+  ),
+  contrasts = map(
+    predictive_specifications,
+    function(features) {
+      attr(
+        model.matrix(
+          reformulate(features),
+          data = predictive_train
+        ),
+        "contrasts"
+      )
+    }
+  ),
+  training_ids = predictive_train$game_id,
+  validation_ids = predictive_validation$game_id,
+  folds = predictive_fold_years
+)
+
+saveRDS(
+  predictive_design,
+  file.path(
+    predictive_paths$output,
+    "models",
+    "predictive_design.rds"
+  )
+)
+
+saveRDS(
+  predictive_game_results,
+  file.path(
+    predictive_paths$output,
+    "models",
+    "validation_predictions.rds"
+  )
+)
+
+saveRDS(
+  list(
+    metrics = predictive_metrics,
+    block_bootstrap = predictive_block_bootstrap
+  ),
+  file.path(
+    predictive_paths$output,
+    "functions",
+    "predictive_functions.rds"
+  )
+)
+```
+
+## 9.8.3 Export Validation
+
+```{r}
+predictive_export_checks <- imap_dfr(
+  predictive_tables,
+  function(result_data, table_id) {
+
+    rds_path <- file.path(
+      predictive_paths$output,
+      "tables",
+      paste0(table_id, ".rds")
+    )
+
+    csv_path <- file.path(
+      predictive_paths$output,
+      "tables",
+      paste0(table_id, ".csv")
+    )
+
+    tibble(
+      table = table_id,
+      rds_exists = file.exists(rds_path),
+      csv_exists = file.exists(csv_path),
+      identical = identical(
+        result_data,
+        readRDS(rds_path)
+      )
+    )
+  }
+)
+
+knitr::kable(predictive_export_checks)
+```
+
+## 9.8.4 Model Recovery Validation
+
+```{r}
+predictive_restored_models <- readRDS(
+  file.path(
+    predictive_paths$output,
+    "models",
+    "predictive_models.rds"
+  )
+)
+
+predictive_recovery_checks <- map_dfr(
+  names(predictive_specifications),
+  function(spec_id) {
+
+    x <- predictive_matrices[[spec_id]]$validation
+
+    lambda_value <- elastic_selected |>
+      filter(specification == spec_id) |>
+      pull(lambda)
+
+    elastic_restored <- as.numeric(
+      predict(
+        predictive_restored_models$elastic[[spec_id]],
+        newx = x,
+        s = lambda_value
+      )
+    )
+
+    forest_restored <- predict(
+      predictive_restored_models$forest[[spec_id]],
+      data = x,
+      num.threads = 2
+    )$predictions
+
+    boost_restored_model <- xgb.load(
+      file.path(
+        predictive_paths$output,
+        "models",
+        predictive_restored_models$boost_files[[spec_id]]
+      )
+    )
+
+    boost_restored <- predict(
+      boost_restored_model,
+      xgb.DMatrix(x, nthread = 2)
+    )
+
+    tibble(
+      specification = spec_id,
+      elastic_max_error = max(abs(
+        elastic_restored -
+          elastic_predictions[[spec_id]]
+      )),
+      forest_max_error = max(abs(
+        forest_restored -
+          forest_predictions[[spec_id]]
+      )),
+      boost_max_error = max(abs(
+        boost_restored -
+          boost_predictions[[spec_id]]
+      ))
+    )
+  }
+)
+
+knitr::kable(
+  predictive_recovery_checks,
+  digits = 10
+)
+```
+
+## 9.8.5 Final Validation
+
+```{r}
+predictive_final_checks <- tibble(
+  check = c(
+    "Population checks passed",
+    "Nine fitted specifications",
+    "Matched validation predictions",
+    "Finite predictions",
+    "Nine primary inference comparisons",
+    "Twenty-seven sensitivity comparisons",
+    "All result tables exported",
+    "Result tables restored identically",
+    "All models recovered",
+    "Final test excluded"
+  ),
+  passed = c(
+    all(predictive_checks$passed),
+
+    nrow(predictive_performance) == 9,
+
+    nrow(predictive_game_results) ==
+      9 * nrow(predictive_validation) &&
+      !anyDuplicated(
+        predictive_game_results[
+          c("algorithm", "specification", "game_id")
+        ]
+      ),
+
+    all(is.finite(
+      predictive_game_results$predicted
+    )),
+
+    nrow(predictive_primary_inference) == 9,
+
+    nrow(predictive_bootstrap_results) == 27,
+
+    all(predictive_export_checks$rds_exists) &&
+      all(predictive_export_checks$csv_exists),
+
+    all(predictive_export_checks$identical),
+
+    all(
+      as.matrix(
+        select(
+          predictive_recovery_checks,
+          ends_with("_max_error")
+        )
+      ) < 1e-6
+    ),
+
+    all(predictive_data$season <= 2022)
+  )
+)
+
+knitr::kable(predictive_final_checks)
+
+stopifnot(all(predictive_final_checks$passed))
+```
+
+## 9.8.6 Phase Manifest
+
+```{r}
+predictive_manifest <- list(
+  phase = "09",
+  completed_at = Sys.time(),
+  training_seasons = 2006:2020,
+  validation_seasons = 2021:2022,
+  final_test_seasons = 2023:2025,
+  training_games = nrow(predictive_train),
+  validation_games = nrow(predictive_validation),
+  algorithms = c(
+    "Elastic Net",
+    "Random Forest",
+    "XGBoost"
+  ),
+  specifications = predictive_specifications,
+  primary_quality_model =
+    predictive_rating_manifest$primary_quality_model,
+  primary_predictive_model =
+    predictive_performance |>
+    slice_min(RMSE, n = 1, with_ties = FALSE),
+  primary_block_length = 14,
+  sensitivity_block_lengths = c(7, 14, 28),
+  bootstrap_repetitions = 4999,
+  multiplicity_adjustment = "Holm",
+  exported_tables = names(predictive_tables),
+  validation = predictive_final_checks
+)
+
+saveRDS(
+  predictive_manifest,
+  file.path(
+    predictive_paths$output,
+    "predictive_manifest.rds"
+  )
+)
+
+tibble(
+  metric = c(
+    "Training games",
+    "Validation games",
+    "Fitted specifications",
+    "Significant primary comparisons",
+    "Stable significant comparisons",
+    "Exported tables",
+    "Validation checks passed"
+  ),
+  value = c(
+    nrow(predictive_train),
+    nrow(predictive_validation),
+    nrow(predictive_performance),
+    sum(predictive_primary_inference$significant),
+    sum(predictive_inference_sensitivity$significant_all),
+    length(predictive_tables),
+    sum(predictive_final_checks$passed)
+  )
+) |>
+  knitr::kable()
+
+gc()
+```
+
+

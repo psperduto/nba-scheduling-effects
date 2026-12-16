@@ -1,0 +1,6232 @@
+---
+title: "04_exploratory_analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 150
+)
+
+knitr::opts_knit$set(
+  root.dir = normalizePath(
+    if (dir.exists("data/processed/nba")) "." else ".."
+  )
+)
+
+library(tidyverse)
+library(lubridate)
+library(scales)
+
+theme_set(theme_minimal(base_size = 12))
+```
+
+# 1. Data Preparation
+
+## Load Data
+
+```{r load-data}
+nba_team_games <- readRDS(
+  "data/processed/nba/nba_team_games.rds"
+)
+
+feature_dictionary <- readRDS(
+  "data/processed/nba/nba_feature_dictionary.rds"
+)
+
+pregame_predictor_features <- readRDS(
+  "data/processed/reference/nba_pregame_predictors.rds"
+)
+
+excluded_predictor_features <- readRDS(
+  "data/processed/reference/nba_excluded_predictors.rds"
+)
+
+dim(nba_team_games)
+```
+
+
+## Dataset Overview
+
+```{r dataset-overview}
+dataset_overview <- tibble(
+  seasons = n_distinct(nba_team_games$season),
+  franchises = n_distinct(nba_team_games$team_id),
+  games = n_distinct(nba_team_games$game_id),
+  observations = nrow(nba_team_games),
+  variables = ncol(nba_team_games),
+  candidate_predictors = length(pregame_predictor_features)
+)
+
+knitr::kable(dataset_overview)
+```
+
+## Season Composition
+
+```{r season-composition}
+season_summary <- nba_team_games |>
+  group_by(season) |>
+  summarise(
+    games = n_distinct(game_id),
+    teams = n_distinct(team_id),
+    first_game = min(game_date),
+    last_game = max(game_date),
+    season_duration = as.integer(last_game - first_game),
+    .groups = "drop"
+  )
+
+knitr::kable(season_summary)
+```
+
+## Game Type Distribution
+
+```{r game-type-distribution}
+game_type_summary <- nba_team_games |>
+  distinct(game_id, season, season_type) |>
+  count(season_type, name = "games") |>
+  mutate(proportion = games / sum(games))
+
+knitr::kable(game_type_summary, digits = 4)
+```
+
+## Games by Season
+
+```{r games-by-season}
+ggplot(season_summary, aes(x = season, y = games)) +
+  geom_col(fill = "steelblue", width = 0.75) +
+  scale_x_continuous(breaks = 2006:2025) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "NBA Games by Season",
+    x = "Season",
+    y = "Games"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+
+## Temporal Data Partitioning
+
+```{r temporal-split}
+# Chronological season boundaries
+
+train_seasons <- 2006:2020
+validation_seasons <- 2021:2022
+test_seasons <- 2023:2025
+
+# Partition data
+
+nba_train <- nba_team_games |>
+  filter(season %in% train_seasons)
+
+nba_validation <- nba_team_games |>
+  filter(season %in% validation_seasons)
+
+nba_test <- nba_team_games |>
+  filter(season %in% test_seasons)
+
+# Partition summary
+
+data_partitions <- list(
+  Training = nba_train,
+  Validation = nba_validation,
+  Testing = nba_test
+)
+
+split_summary <- imap_dfr(
+  data_partitions,
+  function(data, partition_name) {
+    tibble(
+      partition = partition_name,
+      first_season = min(data$season),
+      last_season = max(data$season),
+      seasons = n_distinct(data$season),
+      games = n_distinct(data$game_id),
+      observations = nrow(data)
+    )
+  }
+) |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(split_summary, digits = 4)
+
+# Partition integrity
+
+stopifnot(
+  nrow(nba_train) +
+    nrow(nba_validation) +
+    nrow(nba_test) == nrow(nba_team_games),
+
+  length(intersect(
+    nba_train$game_id,
+    nba_validation$game_id
+  )) == 0L,
+
+  length(intersect(
+    nba_train$game_id,
+    nba_test$game_id
+  )) == 0L,
+
+  length(intersect(
+    nba_validation$game_id,
+    nba_test$game_id
+  )) == 0L,
+
+  max(nba_train$game_date_time) <
+    min(nba_validation$game_date_time),
+
+  max(nba_validation$game_date_time) <
+    min(nba_test$game_date_time)
+)
+
+message("Temporal partition validation passed.")
+```
+
+# Historical Scheduling Trends
+
+## Season-Level Scheduling Summary
+
+```{r historical-scheduling-summary}
+# Training regular-season observations
+
+nba_train_regular <- nba_train |>
+  filter(season_type == 2)
+
+# Season-level scheduling characteristics
+
+season_scheduling <- nba_train_regular |>
+  group_by(season) |>
+  summarise(
+    team_games = n(),
+    mean_rest_days = mean(rest_days, na.rm = TRUE),
+    median_rest_days = median(rest_days, na.rm = TRUE),
+    mean_recovery_hours = mean(
+      hours_between_games, na.rm = TRUE
+    ),
+    b2b_rate = mean(back_to_back, na.rm = TRUE),
+    three_in_four_rate = mean(
+      three_in_four, na.rm = TRUE
+    ),
+    four_in_five_rate = mean(
+      four_in_five, na.rm = TRUE
+    ),
+    mean_games_7d = mean(games_last_7d, na.rm = TRUE),
+    mean_travel_miles = mean(
+      travel_distance_miles, na.rm = TRUE
+    ),
+    mean_travel_burden = mean(
+      travel_miles_per_recovery_day, na.rm = TRUE
+    ),
+    timezone_crossing_rate = mean(
+      timezone_crossing, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(season_scheduling, digits = 3)
+```
+
+## Historical Scheduling Congestion
+
+```{r historical-congestion}
+congestion_trends <- season_scheduling |>
+  select(
+    season,
+    b2b_rate,
+    three_in_four_rate,
+    four_in_five_rate
+  ) |>
+  pivot_longer(
+    -season,
+    names_to = "metric",
+    values_to = "rate"
+  ) |>
+  mutate(
+    metric = factor(
+      metric,
+      levels = c(
+        "b2b_rate",
+        "three_in_four_rate",
+        "four_in_five_rate"
+      ),
+      labels = c(
+        "Back-to-back",
+        "Three in four",
+        "Four in five"
+      )
+    )
+  )
+
+ggplot(
+  congestion_trends,
+  aes(x = season, y = rate, color = metric)
+) +
+  geom_vline(
+    xintercept = c(2012, 2020),
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(labels = percent) +
+  scale_x_continuous(breaks = train_seasons) +
+  scale_color_manual(
+    values = c("#2166AC", "#D6604D", "#4393C3")
+  ) +
+  labs(
+    title = "Historical NBA Scheduling Congestion",
+    subtitle = "Regular-season training observations",
+    x = "Season",
+    y = "Proportion of team-games",
+    color = NULL,
+    caption = "Dashed lines indicate lockout and pandemic seasons."
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+```
+
+## Historical Rest and Recovery
+
+```{r historical-rest}
+ggplot(
+  season_scheduling,
+  aes(x = season, y = mean_rest_days)
+) +
+  geom_vline(
+    xintercept = c(2012, 2020),
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  geom_point(color = "#2166AC", size = 2.5) +
+  scale_x_continuous(breaks = train_seasons) +
+  labs(
+    title = "Average Rest Between NBA Games",
+    subtitle = "Regular-season training observations",
+    x = "Season",
+    y = "Mean rest days"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+
+# Rest and Recovery
+
+## Rest Distribution
+
+```{r rest-distribution}
+rest_distribution <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 7, "7+", as.character(rest_days)),
+      levels = c(as.character(0:6), "7+")
+    )
+  ) |>
+  count(rest_category, name = "observations") |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(rest_distribution, digits = 4)
+
+ggplot(
+  rest_distribution,
+  aes(x = rest_category, y = proportion)
+) +
+  geom_col(fill = "#2166AC", width = 0.7) +
+  geom_text(
+    aes(label = percent(proportion, accuracy = 0.1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Distribution of Rest Days",
+    subtitle = "Regular-season training observations",
+    x = "Rest days",
+    y = "Proportion of team-games"
+  )
+```
+
+## Recovery Interval Distribution
+
+```{r recovery-distribution}
+recovery_summary <- nba_train_regular |>
+  summarise(
+    observations = sum(!is.na(hours_between_games)),
+    mean = mean(hours_between_games, na.rm = TRUE),
+    sd = sd(hours_between_games, na.rm = TRUE),
+    minimum = min(hours_between_games, na.rm = TRUE),
+    p05 = quantile(hours_between_games, 0.05, na.rm = TRUE),
+    p25 = quantile(hours_between_games, 0.25, na.rm = TRUE),
+    median = median(hours_between_games, na.rm = TRUE),
+    p75 = quantile(hours_between_games, 0.75, na.rm = TRUE),
+    p95 = quantile(hours_between_games, 0.95, na.rm = TRUE),
+    p99 = quantile(hours_between_games, 0.99, na.rm = TRUE),
+    maximum = max(hours_between_games, na.rm = TRUE)
+  )
+
+knitr::kable(recovery_summary, digits = 2)
+
+ggplot(
+  nba_train_regular |>
+    filter(
+      !is.na(hours_between_games),
+      hours_between_games <= 168
+    ),
+  aes(x = hours_between_games)
+) +
+  geom_histogram(
+    binwidth = 2,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.15
+  ) +
+  scale_x_continuous(breaks = seq(24, 168, 24)) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Elapsed Time Between Consecutive Games",
+    subtitle = "Recovery intervals of seven days or less",
+    x = "Hours between tipoffs",
+    y = "Team-games"
+  )
+```
+
+## Extended Rest Intervals
+
+```{r extended-rest}
+extended_rest_summary <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  group_by(season) |>
+  summarise(
+    observations = n(),
+    rest_over_7d = sum(rest_days > 7),
+    rest_over_14d = sum(rest_days > 14),
+    rest_over_30d = sum(rest_days > 30),
+    maximum_rest = max(rest_days),
+    mean_rest_all = mean(rest_days),
+    mean_rest_7d = mean(rest_days[rest_days <= 7]),
+    median_rest = median(rest_days),
+    .groups = "drop"
+  )
+
+knitr::kable(extended_rest_summary, digits = 3)
+```
+
+## Extended Rest Sensitivity
+
+```{r rest-sensitivity}
+rest_sensitivity <- extended_rest_summary |>
+  select(season, mean_rest_all, mean_rest_7d) |>
+  pivot_longer(
+    -season,
+    names_to = "sample",
+    values_to = "mean_rest"
+  ) |>
+  mutate(
+    sample = recode(
+      sample,
+      mean_rest_all = "All intervals",
+      mean_rest_7d = "Rest days <= 7"
+    )
+  )
+
+ggplot(
+  rest_sensitivity,
+  aes(x = season, y = mean_rest, color = sample)
+) +
+  geom_vline(
+    xintercept = c(2012, 2020),
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = train_seasons) +
+  scale_color_manual(
+    values = c(
+      "All intervals" = "#2166AC",
+      "Rest days <= 7" = "#D6604D"
+    )
+  ) +
+  labs(
+    title = "Sensitivity of Average Rest to Extended Interruptions",
+    x = "Season",
+    y = "Mean rest days",
+    color = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+```
+
+# Schedule Congestion
+
+## Rolling Game Counts
+
+```{r rolling-game-counts}
+congestion_variables <- c(
+  "games_last_3d",
+  "games_last_5d",
+  "games_last_7d",
+  "games_last_14d",
+  "games_last_30d"
+)
+
+congestion_summary <- nba_train_regular |>
+  select(all_of(congestion_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "games"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    observations = sum(!is.na(games)),
+    mean = mean(games, na.rm = TRUE),
+    sd = sd(games, na.rm = TRUE),
+    minimum = min(games, na.rm = TRUE),
+    median = median(games, na.rm = TRUE),
+    p95 = quantile(games, 0.95, na.rm = TRUE),
+    maximum = max(games, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(congestion_summary, digits = 3)
+```
+
+## Congestion Distributions
+
+```{r congestion-distributions}
+nba_train_regular |>
+  select(all_of(congestion_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "window",
+    values_to = "games"
+  ) |>
+  mutate(
+    window = factor(
+      window,
+      levels = congestion_variables,
+      labels = c(
+        "3 days",
+        "5 days",
+        "7 days",
+        "14 days",
+        "30 days"
+      )
+    )
+  ) |>
+  ggplot(aes(x = games)) +
+  geom_bar(fill = "#2166AC", width = 0.8) +
+  facet_wrap(
+    ~ window,
+    scales = "free",
+    ncol = 3
+  ) +
+  scale_x_continuous(breaks = scales::breaks_width(2)) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Rolling Schedule Congestion",
+    x = "Previous games",
+    y = "Team-games"
+  )
+```
+
+## Rest and Weekly Congestion
+
+```{r rest-congestion-relationship}
+rest_congestion <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  count(
+    rest_category,
+    games_last_7d,
+    name = "observations"
+  ) |>
+  group_by(rest_category) |>
+  mutate(
+    proportion = observations / sum(observations)
+  ) |>
+  ungroup()
+
+ggplot(
+  rest_congestion,
+  aes(
+    x = games_last_7d,
+    y = rest_category,
+    fill = proportion
+  )
+) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(
+    aes(
+      label = percent(proportion, accuracy = 0.1),
+      color = proportion > 0.4
+    ),
+    size = 3.5
+  ) +
+  scale_color_manual(
+    values = c("black", "white"),
+    guide = "none"
+  ) +
+  scale_fill_gradient(
+    low = "#F7FBFF",
+    high = "#08519C",
+    labels = percent
+  ) +
+  scale_x_continuous(
+    breaks = scales::breaks_width(1)
+  ) +
+  labs(
+    title = "Immediate Rest and Weekly Schedule Congestion",
+    subtitle = "Conditional distribution within each rest category",
+    x = "Games played in preceding seven days",
+    y = "Rest days",
+    fill = "Proportion"
+  )
+```
+
+## Congestion Conditional on Rest
+
+```{r conditional-congestion}
+conditional_congestion_summary <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  group_by(rest_category) |>
+  summarise(
+    observations = n(),
+    mean_games_7d = mean(games_last_7d),
+    sd_games_7d = sd(games_last_7d),
+    mean_games_14d = mean(games_last_14d),
+    sd_games_14d = sd(games_last_14d),
+    mean_games_30d = mean(games_last_30d),
+    sd_games_30d = sd(games_last_30d),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  conditional_congestion_summary,
+  digits = 3
+)
+```
+
+# Travel and Geography
+
+## Travel Distance Summary
+
+```{r travel-distance-summary}
+travel_summary <- nba_train_regular |>
+  filter(!is.na(travel_distance_miles)) |>
+  summarise(
+    observations = n(),
+    zero_travel_rate = mean(travel_distance_miles == 0),
+    mean = mean(travel_distance_miles),
+    sd = sd(travel_distance_miles),
+    minimum = min(travel_distance_miles),
+    p25 = quantile(travel_distance_miles, 0.25),
+    median = median(travel_distance_miles),
+    p75 = quantile(travel_distance_miles, 0.75),
+    p90 = quantile(travel_distance_miles, 0.90),
+    p95 = quantile(travel_distance_miles, 0.95),
+    p99 = quantile(travel_distance_miles, 0.99),
+    maximum = max(travel_distance_miles)
+  )
+
+knitr::kable(travel_summary, digits = 3)
+```
+
+## Travel Distance Distribution
+
+```{r travel-distance-distribution}
+nba_train_regular |>
+  filter(!is.na(travel_distance_miles)) |>
+  ggplot(aes(x = travel_distance_miles)) +
+  geom_histogram(
+    binwidth = 100,
+    boundary = 0,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Distribution of NBA Travel Distances",
+    subtitle = "Great-circle displacement between consecutive venues",
+    x = "Travel distance (miles)",
+    y = "Team-games"
+  )
+```
+
+## Historical Travel Trends
+
+```{r historical-travel-trends}
+season_scheduling |>
+  select(
+    season,
+    mean_travel_miles,
+    mean_travel_burden
+  ) |>
+  pivot_longer(
+    -season,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      mean_travel_miles = "Travel distance (miles)",
+      mean_travel_burden = "Miles per recovery day"
+    )
+  ) |>
+  ggplot(aes(x = season, y = value)) +
+  geom_vline(
+    xintercept = c(2012, 2020),
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  geom_point(color = "#2166AC", size = 2) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  scale_x_continuous(breaks = train_seasons) +
+  labs(
+    title = "Historical Travel and Recovery-Adjusted Burden",
+    x = "Season",
+    y = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+## Travel Conditional on Rest
+
+```{r travel-conditional-rest}
+travel_by_rest <- nba_train_regular |>
+  filter(
+    !is.na(rest_days),
+    !is.na(travel_distance_miles)
+  ) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  group_by(rest_category) |>
+  summarise(
+    observations = n(),
+    zero_travel_rate = mean(travel_distance_miles == 0),
+    mean_distance = mean(travel_distance_miles),
+    median_distance = median(travel_distance_miles),
+    p95_distance = quantile(travel_distance_miles, 0.95),
+    mean_burden = mean(
+      travel_miles_per_recovery_day,
+      na.rm = TRUE
+    ),
+    median_burden = median(
+      travel_miles_per_recovery_day,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(travel_by_rest, digits = 3)
+```
+
+## Travel Distance and Recovery-Adjusted Burden
+
+```{r travel-burden-comparison}
+nba_train_regular |>
+  filter(
+    !is.na(rest_days),
+    !is.na(travel_distance_miles),
+    !is.na(travel_miles_per_recovery_day)
+  ) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  select(
+    rest_category,
+    travel_distance_miles,
+    travel_miles_per_recovery_day
+  ) |>
+  pivot_longer(
+    -rest_category,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      travel_distance_miles = "Travel distance (miles)",
+      travel_miles_per_recovery_day = "Miles per recovery day"
+    )
+  ) |>
+  ggplot(aes(x = rest_category, y = value)) +
+  geom_boxplot(
+    fill = "#2166AC",
+    alpha = 0.65,
+    outlier.alpha = 0.1,
+    outlier.size = 0.7
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Travel Exposure by Available Rest",
+    x = "Rest days",
+    y = NULL
+  )
+```
+
+# Directional Travel and Time Zones
+
+## Time-Zone Displacement
+
+```{r timezone-distribution}
+timezone_distribution <- nba_train_regular |>
+  filter(!is.na(timezone_change_hours)) |>
+  count(
+    timezone_change_hours,
+    name = "observations"
+  ) |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(timezone_distribution, digits = 4)
+
+ggplot(
+  timezone_distribution,
+  aes(
+    x = timezone_change_hours,
+    y = proportion,
+    fill = factor(sign(timezone_change_hours))
+  )
+) +
+  geom_col(width = 0.75) +
+  geom_text(
+    aes(label = percent(proportion, accuracy = 0.1)),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_fill_manual(
+    values = c(
+      "-1" = "#4393C3",
+      "0" = "#969696",
+      "1" = "#D6604D"
+    ),
+    guide = "none"
+  ) +
+  scale_x_continuous(
+    breaks = sort(unique(
+      timezone_distribution$timezone_change_hours
+    ))
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Time-Zone Displacement",
+    subtitle = "Negative: clock delay | Positive: clock advance",
+    x = "Time-zone change (hours)",
+    y = "Proportion of team-games"
+  )
+```
+
+## Directional Travel Summary
+
+```{r directional-travel-summary}
+directional_travel_summary <- nba_train_regular |>
+  filter(!is.na(travel_distance_miles)) |>
+  mutate(
+    travel_direction = case_when(
+      travel_distance_miles == 0 ~ "No displacement",
+      longitude_change > 0 ~ "Eastward",
+      longitude_change < 0 ~ "Westward",
+      TRUE ~ "Neither"
+    )
+  ) |>
+  group_by(travel_direction) |>
+  summarise(
+    observations = n(),
+    mean_distance = mean(travel_distance_miles),
+    median_distance = median(travel_distance_miles),
+    mean_recovery_hours = mean(hours_between_games),
+    b2b_rate = mean(back_to_back),
+    timezone_crossing_rate = mean(timezone_crossing),
+    mean_travel_burden = mean(
+      travel_miles_per_recovery_day
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(directional_travel_summary, digits = 3)
+```
+
+## Distance and Time-Zone Crossings
+
+```{r distance-timezone-relationship}
+nba_train_regular |>
+  filter(
+    !is.na(travel_distance_miles),
+    !is.na(timezone_change_hours)
+  ) |>
+  ggplot(
+    aes(
+      x = factor(timezone_change_hours),
+      y = travel_distance_miles
+    )
+  ) +
+  geom_boxplot(
+    fill = "#2166AC",
+    alpha = 0.65,
+    outlier.alpha = 0.15,
+    outlier.size = 0.7
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Travel Distance by Time-Zone Displacement",
+    x = "Time-zone change (hours)",
+    y = "Travel distance (miles)"
+  )
+```
+
+## Time-Zone Displacement Conditional on Rest
+
+```{r timezone-conditional-rest}
+timezone_rest_summary <- nba_train_regular |>
+  filter(
+    !is.na(rest_days),
+    !is.na(timezone_change_hours)
+  ) |>
+  mutate(
+    rest_category = factor(
+      if_else(
+        rest_days >= 4,
+        "4+",
+        as.character(rest_days)
+      ),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  count(
+    rest_category,
+    timezone_change_hours,
+    name = "observations"
+  ) |>
+  group_by(rest_category) |>
+  mutate(
+    proportion = observations / sum(observations)
+  ) |>
+  ungroup()
+
+ggplot(
+  timezone_rest_summary,
+  aes(
+    x = factor(timezone_change_hours),
+    y = rest_category,
+    fill = proportion
+  )
+) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(
+    aes(
+      label = percent(proportion, accuracy = 0.1),
+      color = proportion > 0.4
+    ),
+    size = 3.2
+  ) +
+  scale_color_manual(
+    values = c("black", "white"),
+    guide = "none"
+  ) +
+  scale_fill_gradient(
+    low = "#F7FBFF",
+    high = "#08519C",
+    labels = percent
+  ) +
+  labs(
+    title = "Time-Zone Displacement and Available Rest",
+    x = "Time-zone change (hours)",
+    y = "Rest days",
+    fill = "Proportion"
+  )
+```
+
+## Directional Circadian Exposure
+
+```{r directional-circadian-exposure}
+circadian_direction_summary <- nba_train_regular |>
+  filter(
+    !is.na(timezone_change_hours),
+    timezone_change_hours != 0
+  ) |>
+  mutate(
+    direction = if_else(
+      timezone_change_hours > 0,
+      "Clock advance",
+      "Clock delay"
+    )
+  ) |>
+  group_by(direction) |>
+  summarise(
+    observations = n(),
+    mean_timezone_shift = mean(
+      abs(timezone_change_hours)
+    ),
+    mean_recovery_hours = mean(hours_between_games),
+    mean_timezone_burden = mean(
+      timezone_hours_per_recovery_day
+    ),
+    mean_distance = mean(travel_distance_miles),
+    b2b_rate = mean(back_to_back),
+    .groups = "drop"
+  )
+
+knitr::kable(circadian_direction_summary, digits = 3)
+```
+
+
+# Dynamic Circadian Adaptation
+
+## Circadian Displacement Summary
+
+```{r circadian-displacement-summary}
+circadian_variables <- c(
+  "circadian_symmetric",
+  "circadian_moderate",
+  "circadian_strong"
+)
+
+circadian_distributions <- nba_train_regular |>
+  select(all_of(circadian_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "specification",
+    values_to = "displacement"
+  ) |>
+  filter(!is.na(displacement)) |>
+  mutate(
+    specification = factor(
+      specification,
+      levels = circadian_variables,
+      labels = c(
+        "Symmetric",
+        "Moderate asymmetry",
+        "Strong asymmetry"
+      )
+    )
+  )
+
+circadian_descriptives <- circadian_distributions |>
+  group_by(specification) |>
+  summarise(
+    observations = n(),
+    mean = mean(displacement),
+    sd = sd(displacement),
+    mean_absolute = mean(abs(displacement)),
+    p05 = quantile(displacement, 0.05),
+    median = median(displacement),
+    p95 = quantile(displacement, 0.95),
+    minimum = min(displacement),
+    maximum = max(displacement),
+    .groups = "drop"
+  )
+
+knitr::kable(circadian_descriptives, digits = 3)
+```
+
+## Circadian Displacement Distribution
+
+```{r circadian-displacement-distribution}
+ggplot(
+  circadian_distributions,
+  aes(x = displacement)
+) +
+  geom_histogram(
+    binwidth = 0.15,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.15
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_wrap(
+    ~ specification,
+    ncol = 1
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Dynamic Circadian Displacement",
+    x = "Estimated residual displacement (hours)",
+    y = "Team-games"
+  )
+```
+
+## Residual Circadian Disruption
+
+```{r residual-circadian-disruption}
+residual_circadian <- nba_train_regular |>
+  filter(
+    !is.na(timezone_change_hours),
+    !is.na(circadian_moderate)
+  ) |>
+  mutate(
+    current_shift = if_else(
+      timezone_change_hours == 0,
+      "No current shift",
+      "Current shift"
+    )
+  )
+
+residual_circadian_summary <- residual_circadian |>
+  group_by(current_shift) |>
+  summarise(
+    observations = n(),
+    mean_absolute = mean(circadian_absolute_moderate),
+    median_absolute = median(circadian_absolute_moderate),
+    disruption_30min = mean(
+      circadian_absolute_moderate >= 0.5
+    ),
+    disruption_1hr = mean(
+      circadian_absolute_moderate >= 1
+    ),
+    disruption_2hr = mean(
+      circadian_absolute_moderate >= 2
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(residual_circadian_summary, digits = 3)
+
+ggplot(
+  residual_circadian,
+  aes(
+    x = circadian_absolute_moderate,
+    color = current_shift
+  )
+) +
+  stat_ecdf(linewidth = 1) +
+  scale_color_manual(
+    values = c(
+      "No current shift" = "#2166AC",
+      "Current shift" = "#D6604D"
+    )
+  ) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Residual Circadian Disruption",
+    x = "Absolute circadian displacement (hours)",
+    y = "Cumulative proportion",
+    color = NULL
+  )
+```
+
+## Circadian Displacement by Rest
+
+```{r circadian-by-rest}
+circadian_rest_summary <- nba_train_regular |>
+  filter(
+    !is.na(rest_days),
+    !is.na(circadian_absolute_moderate)
+  ) |>
+  mutate(
+    rest_category = factor(
+      if_else(
+        rest_days >= 4,
+        "4+",
+        as.character(rest_days)
+      ),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  group_by(rest_category) |>
+  summarise(
+    observations = n(),
+    mean_current_shift = mean(
+      absolute_timezone_change
+    ),
+    mean_symmetric = mean(
+      circadian_absolute_symmetric
+    ),
+    mean_moderate = mean(
+      circadian_absolute_moderate
+    ),
+    mean_strong = mean(
+      circadian_absolute_strong
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(circadian_rest_summary, digits = 3)
+
+circadian_rest_summary |>
+  select(
+    rest_category,
+    mean_symmetric,
+    mean_moderate,
+    mean_strong
+  ) |>
+  pivot_longer(
+    -rest_category,
+    names_to = "specification",
+    values_to = "displacement"
+  ) |>
+  mutate(
+    specification = recode(
+      specification,
+      mean_symmetric = "Symmetric",
+      mean_moderate = "Moderate asymmetry",
+      mean_strong = "Strong asymmetry"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = rest_category,
+      y = displacement,
+      color = specification,
+      group = specification
+    )
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  labs(
+    title = "Circadian Displacement by Available Rest",
+    x = "Rest days",
+    y = "Mean absolute displacement (hours)",
+    color = NULL
+  )
+```
+
+## Circadian Specification Correlations
+
+```{r circadian-specification-correlations}
+circadian_correlation <- nba_train_regular |>
+  select(
+    absolute_timezone_change,
+    circadian_absolute_symmetric,
+    circadian_absolute_moderate,
+    circadian_absolute_strong
+  ) |>
+  cor(use = "complete.obs")
+
+knitr::kable(circadian_correlation, digits = 3)
+```
+
+# Dynamic Fatigue Accumulation
+
+## Fatigue Descriptive Statistics
+
+```{r dynamic-fatigue-summary}
+fatigue_variables <- c(
+  "travel_fatigue_hl1",
+  "travel_fatigue_hl2",
+  "travel_fatigue_hl3",
+  "game_fatigue_hl1",
+  "game_fatigue_hl2",
+  "game_fatigue_hl3"
+)
+
+fatigue_long <- nba_train_regular |>
+  select(all_of(fatigue_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "feature",
+    values_to = "burden"
+  ) |>
+  filter(!is.na(burden)) |>
+  mutate(
+    fatigue_type = if_else(
+      str_starts(feature, "travel"),
+      "Travel fatigue",
+      "Game fatigue"
+    ),
+    half_life = factor(
+      str_extract(feature, "[123]$"),
+      levels = c("1", "2", "3"),
+      labels = c("1 day", "2 days", "3 days")
+    )
+  )
+
+fatigue_descriptives <- fatigue_long |>
+  group_by(fatigue_type, half_life) |>
+  summarise(
+    observations = n(),
+    mean = mean(burden),
+    sd = sd(burden),
+    median = median(burden),
+    p95 = quantile(burden, 0.95),
+    p99 = quantile(burden, 0.99),
+    maximum = max(burden),
+    .groups = "drop"
+  )
+
+knitr::kable(fatigue_descriptives, digits = 3)
+```
+
+## Fatigue Distributions
+
+```{r dynamic-fatigue-distributions}
+ggplot(
+  fatigue_long,
+  aes(x = burden, color = half_life)
+) +
+  geom_density(linewidth = 1) +
+  facet_wrap(
+    ~ fatigue_type,
+    scales = "free",
+    ncol = 1
+  ) +
+  scale_color_manual(
+    values = c(
+      "1 day" = "#4393C3",
+      "2 days" = "#2166AC",
+      "3 days" = "#D6604D"
+    )
+  ) +
+  labs(
+    title = "Dynamic Fatigue Distributions",
+    x = "Accumulated burden",
+    y = "Density",
+    color = "Half-life"
+  )
+```
+
+## Fatigue Conditional on Rest
+
+```{r fatigue-conditional-rest}
+fatigue_rest_summary <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  group_by(rest_category) |>
+  summarise(
+    observations = n(),
+    mean_travel_fatigue = mean(
+      travel_fatigue_hl2, na.rm = TRUE
+    ),
+    sd_travel_fatigue = sd(
+      travel_fatigue_hl2, na.rm = TRUE
+    ),
+    mean_game_fatigue = mean(
+      game_fatigue_hl2, na.rm = TRUE
+    ),
+    sd_game_fatigue = sd(
+      game_fatigue_hl2, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(fatigue_rest_summary, digits = 3)
+
+nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  select(
+    rest_category,
+    travel_fatigue_hl2,
+    game_fatigue_hl2
+  ) |>
+  pivot_longer(
+    -rest_category,
+    names_to = "fatigue_type",
+    values_to = "burden"
+  ) |>
+  mutate(
+    fatigue_type = recode(
+      fatigue_type,
+      travel_fatigue_hl2 = "Travel fatigue",
+      game_fatigue_hl2 = "Game fatigue"
+    )
+  ) |>
+  ggplot(aes(x = rest_category, y = burden)) +
+  geom_boxplot(
+    fill = "#2166AC",
+    alpha = 0.65,
+    outlier.alpha = 0.1,
+    outlier.size = 0.7
+  ) +
+  facet_wrap(
+    ~ fatigue_type,
+    scales = "free_y"
+  ) +
+  labs(
+    title = "Accumulated Fatigue by Available Rest",
+    subtitle = "Two-day half-life specification",
+    x = "Rest days",
+    y = "Accumulated burden"
+  )
+```
+
+## Fatigue and Conventional Scheduling Measures
+
+```{r fatigue-correlations}
+fatigue_correlation <- nba_train_regular |>
+  select(
+    rest_days,
+    games_last_7d,
+    games_last_14d,
+    travel_distance_miles,
+    travel_miles_last_7d,
+    travel_miles_per_recovery_day,
+    all_of(fatigue_variables)
+  ) |>
+  cor(
+    use = "complete.obs",
+    method = "spearman"
+  )
+
+knitr::kable(fatigue_correlation, digits = 3)
+```
+
+
+## Historical Fatigue Trends
+
+```{r historical-fatigue-trends}
+season_fatigue <- nba_train_regular |>
+  group_by(season) |>
+  summarise(
+    travel_fatigue = mean(
+      travel_fatigue_hl2, na.rm = TRUE
+    ),
+    game_fatigue = mean(
+      game_fatigue_hl2, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  pivot_longer(
+    -season,
+    names_to = "fatigue_type",
+    values_to = "burden"
+  ) |>
+  mutate(
+    fatigue_type = recode(
+      fatigue_type,
+      travel_fatigue = "Travel fatigue",
+      game_fatigue = "Game fatigue"
+    )
+  )
+
+ggplot(
+  season_fatigue,
+  aes(x = season, y = burden)
+) +
+  geom_vline(
+    xintercept = c(2012, 2020),
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  geom_point(color = "#2166AC", size = 2) +
+  facet_wrap(
+    ~ fatigue_type,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  scale_x_continuous(breaks = train_seasons) +
+  labs(
+    title = "Historical Dynamic Fatigue Trends",
+    subtitle = "Two-day half-life specification",
+    x = "Season",
+    y = "Mean accumulated burden"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+
+
+# Home-Base Displacement
+
+## Home-Base Displacement Summary
+
+```{r home-base-summary}
+home_base_summary <- nba_train_regular |>
+  filter(!is.na(distance_from_home_miles)) |>
+  group_by(game_location) |>
+  summarise(
+    observations = n(),
+    mean_distance = mean(distance_from_home_miles),
+    median_distance = median(distance_from_home_miles),
+    sd_distance = sd(distance_from_home_miles),
+    p95_distance = quantile(distance_from_home_miles, 0.95),
+    mean_games_away = mean(consecutive_games_away_from_base),
+    mean_timezone_displacement = mean(
+      absolute_home_timezone_difference
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(home_base_summary, digits = 3)
+```
+
+## Consecutive Road Games
+
+```{r road-streak-distribution}
+road_streak_distribution <- nba_train_regular |>
+  filter(game_location == "Away") |>
+  count(consecutive_road_games, name = "observations") |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(road_streak_distribution, digits = 4)
+
+ggplot(
+  road_streak_distribution,
+  aes(x = consecutive_road_games, y = proportion)
+) +
+  geom_col(fill = "#2166AC", width = 0.75) +
+  scale_x_continuous(
+    breaks = scales::breaks_width(1)
+  ) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Consecutive Road Games",
+    x = "Road game sequence",
+    y = "Proportion of away games"
+  )
+```
+
+## Distance from Home Base
+
+```{r home-base-distance-distribution}
+nba_train_regular |>
+  filter(
+    game_location == "Away",
+    !is.na(distance_from_home_miles)
+  ) |>
+  ggplot(aes(x = distance_from_home_miles)) +
+  geom_histogram(
+    binwidth = 150,
+    boundary = 0,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Away-Game Distance from Home Base",
+    x = "Distance from home (miles)",
+    y = "Team-games"
+  )
+```
+
+## Scheduling Exposure by Road Sequence
+
+```{r road-sequence-burden}
+road_sequence_summary <- nba_train_regular |>
+  filter(game_location == "Away") |>
+  mutate(
+    road_sequence = factor(
+      if_else(
+        consecutive_road_games >= 6,
+        "6+",
+        as.character(consecutive_road_games)
+      ),
+      levels = c(as.character(1:5), "6+")
+    )
+  ) |>
+  group_by(road_sequence) |>
+  summarise(
+    observations = n(),
+    mean_rest = mean(rest_days, na.rm = TRUE),
+    mean_travel = mean(
+      travel_distance_miles, na.rm = TRUE
+    ),
+    mean_home_distance = mean(
+      distance_from_home_miles, na.rm = TRUE
+    ),
+    mean_travel_fatigue = mean(
+      travel_fatigue_hl2, na.rm = TRUE
+    ),
+    mean_game_fatigue = mean(
+      game_fatigue_hl2, na.rm = TRUE
+    ),
+    mean_circadian_burden = mean(
+      circadian_absolute_moderate, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(road_sequence_summary, digits = 3)
+
+road_sequence_summary |>
+  select(
+    road_sequence,
+    mean_travel,
+    mean_home_distance,
+    mean_travel_fatigue,
+    mean_circadian_burden
+  ) |>
+  pivot_longer(
+    -road_sequence,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      mean_travel = "Recent travel (miles)",
+      mean_home_distance = "Distance from home (miles)",
+      mean_travel_fatigue = "Accumulated travel burden",
+      mean_circadian_burden = "Circadian displacement (hours)"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = road_sequence,
+      y = value,
+      group = 1
+    )
+  ) +
+  geom_line(color = "#2166AC", linewidth = 1) +
+  geom_point(color = "#2166AC", size = 2.5) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  labs(
+    title = "Scheduling Exposure Across Road Sequences",
+    x = "Consecutive road games",
+    y = NULL
+  )
+```
+
+## Home-Base Displacement Correlations
+
+```{r home-base-correlations}
+home_base_correlation <- nba_train_regular |>
+  filter(game_location == "Away") |>
+  select(
+    consecutive_road_games,
+    consecutive_games_away_from_base,
+    distance_from_home_miles,
+    absolute_home_timezone_difference,
+    travel_distance_miles,
+    travel_miles_last_7d,
+    travel_fatigue_hl2,
+    circadian_absolute_moderate
+  ) |>
+  cor(
+    use = "complete.obs",
+    method = "spearman"
+  )
+
+knitr::kable(home_base_correlation, digits = 3)
+```
+
+# Player Workload and Rotation Characteristics
+
+## Workload Descriptive Statistics
+
+```{r player-workload-summary}
+workload_variables <- c(
+  "team_expected_player_minutes_3d",
+  "team_expected_player_minutes_7d",
+  "team_expected_player_minutes_14d",
+  "team_expected_player_minutes_30d",
+  "team_expected_player_fatigue_hl1",
+  "team_expected_player_fatigue_hl2",
+  "team_expected_player_fatigue_hl3",
+  "team_expected_player_recovery_hours",
+  "team_expected_player_b2b"
+)
+
+workload_summary <- nba_train_regular |>
+  select(all_of(workload_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    observations = sum(!is.na(value)),
+    coverage = mean(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    p05 = quantile(value, 0.05, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    p95 = quantile(value, 0.95, na.rm = TRUE),
+    maximum = max(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(workload_summary, digits = 3)
+```
+
+## Expected Rotation Characteristics
+
+```{r expected-rotation-summary}
+rotation_variables <- c(
+  "expected_rotation_players",
+  "expected_rotation_minutes",
+  "expected_rotation_hhi",
+  "expected_effective_rotation_size"
+)
+
+rotation_summary <- nba_train_regular |>
+  select(all_of(rotation_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    observations = sum(!is.na(value)),
+    coverage = mean(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    p05 = quantile(value, 0.05, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    p95 = quantile(value, 0.95, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(rotation_summary, digits = 3)
+```
+
+## Effective Rotation Size
+
+```{r effective-rotation-distribution}
+nba_train_regular |>
+  filter(!is.na(expected_effective_rotation_size)) |>
+  ggplot(aes(x = expected_effective_rotation_size)) +
+  geom_histogram(
+    binwidth = 0.2,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Expected Effective Rotation Size",
+    x = "Effective number of players",
+    y = "Team-games"
+  )
+```
+
+## Player Workload by Rest
+
+```{r player-workload-by-rest}
+player_workload_rest <- nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  group_by(rest_category) |>
+  summarise(
+    observations = n(),
+    mean_minutes_7d = mean(
+      team_expected_player_minutes_7d,
+      na.rm = TRUE
+    ),
+    mean_player_fatigue = mean(
+      team_expected_player_fatigue_hl2,
+      na.rm = TRUE
+    ),
+    mean_player_recovery = mean(
+      team_expected_player_recovery_hours,
+      na.rm = TRUE
+    ),
+    mean_effective_rotation = mean(
+      expected_effective_rotation_size,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(player_workload_rest, digits = 3)
+
+nba_train_regular |>
+  filter(!is.na(rest_days)) |>
+  mutate(
+    rest_category = factor(
+      if_else(rest_days >= 4, "4+", as.character(rest_days)),
+      levels = c("0", "1", "2", "3", "4+")
+    )
+  ) |>
+  select(
+    rest_category,
+    team_expected_player_minutes_7d,
+    team_expected_player_fatigue_hl2,
+    expected_effective_rotation_size
+  ) |>
+  pivot_longer(
+    -rest_category,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      team_expected_player_minutes_7d = "Weekly player minutes",
+      team_expected_player_fatigue_hl2 = "Dynamic player workload",
+      expected_effective_rotation_size = "Effective rotation size"
+    )
+  ) |>
+  ggplot(aes(x = rest_category, y = value)) +
+  geom_boxplot(
+    fill = "#2166AC",
+    alpha = 0.65,
+    outlier.alpha = 0.1,
+    outlier.size = 0.7
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 3
+  ) +
+  labs(
+    title = "Player Workload and Rotation by Rest",
+    x = "Rest days",
+    y = NULL
+  )
+```
+
+## Team Scheduling and Player Workload
+
+```{r team-player-workload-correlations}
+player_workload_correlation <- nba_train_regular |>
+  select(
+    rest_days,
+    games_last_7d,
+    games_last_14d,
+    game_fatigue_hl2,
+    travel_fatigue_hl2,
+    team_expected_player_minutes_7d,
+    team_expected_player_minutes_14d,
+    team_expected_player_fatigue_hl2,
+    team_expected_player_recovery_hours,
+    expected_effective_rotation_size
+  ) |>
+  cor(
+    use = "complete.obs",
+    method = "spearman"
+  )
+
+knitr::kable(player_workload_correlation, digits = 3)
+```
+
+## Rotation Depth and Player Workload
+
+```{r rotation-depth-workload}
+rotation_workload_sample <- nba_train_regular |>
+  filter(
+    !is.na(expected_effective_rotation_size),
+    !is.na(team_expected_player_fatigue_hl2),
+    !is.na(back_to_back)
+  ) |>
+  mutate(
+    schedule_condition = if_else(
+      back_to_back == 1,
+      "Back-to-back",
+      "Non-back-to-back"
+    )
+  )
+
+ggplot(
+  rotation_workload_sample,
+  aes(
+    x = expected_effective_rotation_size,
+    y = team_expected_player_fatigue_hl2,
+    color = schedule_condition
+  )
+) +
+  geom_point(alpha = 0.04, size = 0.7) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    linewidth = 1.2
+  ) +
+  scale_color_manual(
+    values = c(
+      "Back-to-back" = "#D6604D",
+      "Non-back-to-back" = "#2166AC"
+    )
+  ) +
+  labs(
+    title = "Rotation Depth and Accumulated Player Workload",
+    x = "Expected effective rotation size",
+    y = "Expected weighted player workload",
+    color = NULL
+  )
+```
+
+
+# Relative Scheduling Advantages
+
+## Rest Matchup Distribution
+
+```{r relative-rest-distribution}
+relative_rest_summary <- nba_train_regular |>
+  filter(!is.na(rest_matchup)) |>
+  count(rest_matchup, name = "observations") |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(relative_rest_summary, digits = 4)
+
+ggplot(
+  relative_rest_summary,
+  aes(x = rest_matchup, y = proportion, fill = rest_matchup)
+) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(label = percent(proportion, accuracy = 0.1)),
+    vjust = -0.5
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Less rest" = "#D6604D",
+      "Equal rest" = "#969696",
+      "More rest" = "#2166AC"
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Relative Rest Conditions",
+    x = NULL,
+    y = "Proportion of team-games"
+  )
+```
+
+## Joint Back-to-Back Conditions
+
+```{r joint-back-to-back}
+b2b_matchup_summary <- nba_train_regular |>
+  filter(!is.na(back_to_back_matchup)) |>
+  count(back_to_back_matchup, name = "observations") |>
+  mutate(
+    proportion = observations / sum(observations)
+  )
+
+knitr::kable(b2b_matchup_summary, digits = 4)
+
+ggplot(
+  b2b_matchup_summary,
+  aes(
+    x = reorder(back_to_back_matchup, -proportion),
+    y = proportion
+  )
+) +
+  geom_col(fill = "#2166AC", width = 0.7) +
+  geom_text(
+    aes(label = percent(proportion, accuracy = 0.1)),
+    vjust = -0.5
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Joint Back-to-Back Conditions",
+    x = NULL,
+    y = "Proportion of team-games"
+  )
+```
+
+## Relative Scheduling Distributions
+
+```{r relative-scheduling-summary}
+relative_eda_variables <- c(
+  "diff_rest_days",
+  "diff_hours_between_games",
+  "diff_games_last_7d",
+  "diff_travel_distance_miles",
+  "diff_travel_miles_per_recovery_day",
+  "diff_game_fatigue_hl2",
+  "diff_travel_fatigue_hl2",
+  "diff_circadian_absolute_moderate",
+  "diff_team_expected_player_fatigue_hl2"
+)
+
+relative_eda_summary <- nba_train_regular |>
+  select(all_of(relative_eda_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "difference"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    observations = sum(!is.na(difference)),
+    coverage = mean(!is.na(difference)),
+    mean = mean(difference, na.rm = TRUE),
+    sd = sd(difference, na.rm = TRUE),
+    mean_absolute = mean(abs(difference), na.rm = TRUE),
+    p05 = quantile(difference, 0.05, na.rm = TRUE),
+    median = median(difference, na.rm = TRUE),
+    p95 = quantile(difference, 0.95, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(relative_eda_summary, digits = 3)
+```
+
+## Relative Scheduling Exposure
+
+```{r relative-scheduling-distributions}
+nba_train_regular |>
+  select(
+    diff_games_last_7d,
+    diff_travel_distance_miles,
+    diff_game_fatigue_hl2,
+    diff_travel_fatigue_hl2,
+    diff_circadian_absolute_moderate,
+    diff_team_expected_player_fatigue_hl2
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "difference"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      diff_games_last_7d = "Weekly game count",
+      diff_travel_distance_miles = "Travel distance",
+      diff_game_fatigue_hl2 = "Game fatigue",
+      diff_travel_fatigue_hl2 = "Travel fatigue",
+      diff_circadian_absolute_moderate = "Circadian burden",
+      diff_team_expected_player_fatigue_hl2 = "Player workload"
+    )
+  ) |>
+  filter(!is.na(difference)) |>
+  ggplot(aes(x = difference)) +
+  geom_histogram(
+    bins = 40,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray25"
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free",
+    ncol = 2
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Relative Scheduling Exposure",
+    subtitle = "Focal team minus opponent",
+    x = "Scheduling difference",
+    y = "Team-games"
+  )
+```
+
+## Scheduling Advantages by Game Location
+
+```{r relative-scheduling-location}
+relative_location_summary <- nba_train_regular |>
+  group_by(game_location) |>
+  summarise(
+    observations = n(),
+    mean_rest_difference = mean(
+      diff_rest_days, na.rm = TRUE
+    ),
+    mean_travel_difference = mean(
+      diff_travel_distance_miles, na.rm = TRUE
+    ),
+    mean_game_fatigue_difference = mean(
+      diff_game_fatigue_hl2, na.rm = TRUE
+    ),
+    mean_travel_fatigue_difference = mean(
+      diff_travel_fatigue_hl2, na.rm = TRUE
+    ),
+    mean_circadian_difference = mean(
+      diff_circadian_absolute_moderate, na.rm = TRUE
+    ),
+    mean_player_workload_difference = mean(
+      diff_team_expected_player_fatigue_hl2,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(relative_location_summary, digits = 3)
+```
+
+## Relative Scheduling Correlations
+
+```{r relative-scheduling-correlations}
+relative_eda_correlation <- nba_train_regular |>
+  select(all_of(relative_eda_variables)) |>
+  cor(
+    use = "complete.obs",
+    method = "spearman"
+  )
+
+knitr::kable(relative_eda_correlation, digits = 3)
+```
+
+# Team Performance
+
+## Performance Descriptive Statistics
+
+```{r performance-descriptives}
+performance_eda_variables <- c(
+  "points",
+  "points_allowed",
+  "point_margin",
+  "offensive_rating",
+  "defensive_rating",
+  "net_rating",
+  "pace",
+  "effective_field_goal_pct",
+  "true_shooting_pct",
+  "turnover_rate",
+  "offensive_rebound_rate",
+  "defensive_rebound_rate",
+  "free_throw_rate",
+  "three_point_attempt_rate"
+)
+
+performance_descriptives <- nba_train_regular |>
+  select(all_of(performance_eda_variables)) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    observations = sum(!is.na(value)),
+    coverage = mean(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    minimum = min(value, na.rm = TRUE),
+    p05 = quantile(value, 0.05, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    p95 = quantile(value, 0.95, na.rm = TRUE),
+    maximum = max(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(performance_descriptives, digits = 3)
+```
+
+## Primary Performance Distributions
+
+```{r primary-performance-distributions}
+nba_train_regular |>
+  select(
+    points,
+    point_margin,
+    offensive_rating,
+    defensive_rating,
+    net_rating,
+    pace
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      points = "Points",
+      point_margin = "Point margin",
+      offensive_rating = "Offensive rating",
+      defensive_rating = "Defensive rating",
+      net_rating = "Net rating",
+      pace = "Pace"
+    )
+  ) |>
+  filter(!is.na(value)) |>
+  ggplot(aes(x = value)) +
+  geom_histogram(
+    bins = 45,
+    fill = "#2166AC",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free",
+    ncol = 2
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Team Performance Distributions",
+    x = NULL,
+    y = "Team-games"
+  )
+```
+
+## Historical Performance Trends
+
+```{r historical-performance-trends}
+season_performance <- nba_train_regular |>
+  group_by(season) |>
+  summarise(
+    mean_points = mean(points),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_pace = mean(pace, na.rm = TRUE),
+    mean_efg = mean(
+      effective_field_goal_pct, na.rm = TRUE
+    ),
+    mean_turnover_rate = mean(
+      turnover_rate, na.rm = TRUE
+    ),
+    mean_three_point_rate = mean(
+      three_point_attempt_rate, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(season_performance, digits = 3)
+
+season_performance |>
+  pivot_longer(
+    -season,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      mean_points = "Points",
+      mean_offensive_rating = "Offensive rating",
+      mean_pace = "Pace",
+      mean_efg = "Effective field goal percentage",
+      mean_turnover_rate = "Turnover rate",
+      mean_three_point_rate = "Three-point attempt rate"
+    )
+  ) |>
+  ggplot(aes(x = season, y = value)) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 2)
+  ) +
+  labs(
+    title = "Historical NBA Performance Trends",
+    x = "Season",
+    y = NULL
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45, hjust = 1
+    )
+  )
+```
+
+## Performance by Game Location
+
+```{r performance-by-location}
+location_performance <- nba_train_regular |>
+  group_by(game_location) |>
+  summarise(
+    observations = n(),
+    win_rate = mean(win),
+    mean_points = mean(points),
+    mean_points_allowed = mean(points_allowed),
+    mean_margin = mean(point_margin),
+    sd_margin = sd(point_margin),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_defensive_rating = mean(
+      defensive_rating, na.rm = TRUE
+    ),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    mean_efg = mean(
+      effective_field_goal_pct, na.rm = TRUE
+    ),
+    mean_turnover_rate = mean(
+      turnover_rate, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(location_performance, digits = 3)
+```
+
+## Historical Home-Court Advantage
+
+```{r historical-home-advantage}
+season_home_advantage <- nba_train_regular |>
+  filter(
+    game_location == "Home",
+    as.character(game_id) != "271219001"
+  ) |>
+  group_by(season) |>
+  summarise(
+    games = n(),
+    home_win_rate = mean(win),
+    home_point_margin = mean(point_margin),
+    home_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(season_home_advantage, digits = 3)
+
+season_home_advantage |>
+  select(
+    season,
+    home_point_margin,
+    home_net_rating
+  ) |>
+  pivot_longer(
+    -season,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      home_point_margin = "Point margin",
+      home_net_rating = "Net rating"
+    )
+  ) |>
+  ggplot(aes(x = season, y = value)) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2
+  ) +
+  facet_wrap(
+    ~ metric,
+    ncol = 1
+  ) +
+  scale_x_continuous(breaks = train_seasons) +
+  labs(
+    title = "Historical Home-Court Advantage",
+    subtitle = "Non-neutral regular-season games",
+    x = "Season",
+    y = "Mean advantage"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45, hjust = 1
+    )
+  )
+```
+
+## Performance Outcome Correlations
+
+```{r performance-outcome-correlations}
+performance_correlation <- nba_train_regular |>
+  select(
+    points,
+    point_margin,
+    win,
+    offensive_rating,
+    defensive_rating,
+    net_rating,
+    pace,
+    effective_field_goal_pct,
+    true_shooting_pct,
+    turnover_rate,
+    offensive_rebound_rate,
+    free_throw_rate
+  ) |>
+  cor(
+    use = "complete.obs",
+    method = "spearman"
+  )
+
+knitr::kable(performance_correlation, digits = 3)
+```
+
+# Scheduling and Performance Relationships
+
+## Matchup Analysis Dataset
+
+```{r matchup-analysis-dataset}
+nba_eda_matchups <- nba_train_regular |>
+  filter(
+    game_location == "Home",
+    as.character(game_id) != "271219001"
+  )
+
+stopifnot(
+  !anyDuplicated(nba_eda_matchups$game_id),
+  all(nba_eda_matchups$season %in% train_seasons)
+)
+
+nba_eda_matchups |>
+  summarise(
+    games = n(),
+    seasons = n_distinct(season),
+    home_win_rate = mean(win),
+    mean_home_margin = mean(point_margin),
+    sd_home_margin = sd(point_margin)
+  ) |>
+  knitr::kable(digits = 3)
+```
+
+## Relative Rest and Performance
+
+```{r relative-rest-performance}
+rest_performance <- nba_eda_matchups |>
+  filter(!is.na(rest_matchup)) |>
+  group_by(rest_matchup) |>
+  summarise(
+    games = n(),
+    home_win_rate = mean(win),
+    mean_margin = mean(point_margin),
+    sd_margin = sd(point_margin),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rest_matchup = factor(
+      rest_matchup,
+      levels = c(
+        "Less rest",
+        "Equal rest",
+        "More rest"
+      )
+    )
+  ) |>
+  arrange(rest_matchup)
+
+knitr::kable(rest_performance, digits = 3)
+
+rest_performance |>
+  select(
+    rest_matchup,
+    home_win_rate,
+    mean_margin,
+    mean_net_rating
+  ) |>
+  pivot_longer(
+    -rest_matchup,
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      home_win_rate = "Home win probability",
+      mean_margin = "Mean point margin",
+      mean_net_rating = "Mean net rating"
+    )
+  ) |>
+  ggplot(aes(
+    x = rest_matchup,
+    y = value,
+    fill = rest_matchup
+  )) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(label = round(value, 3)),
+    vjust = -0.5
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Less rest" = "#D6604D",
+      "Equal rest" = "#969696",
+      "More rest" = "#2166AC"
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.05, 0.15))
+  ) +
+  labs(
+    title = "Relative Rest and Home-Team Performance",
+    x = NULL,
+    y = NULL
+  )
+```
+
+## Rest Differential and Point Margin
+
+```{r rest-differential-performance}
+rest_difference_performance <- nba_eda_matchups |>
+  filter(!is.na(diff_rest_days)) |>
+  mutate(
+    rest_difference = pmax(
+      -4,
+      pmin(4, diff_rest_days)
+    )
+  ) |>
+  group_by(rest_difference) |>
+  summarise(
+    games = n(),
+    mean_margin = mean(point_margin),
+    median_margin = median(point_margin),
+    home_win_rate = mean(win),
+    sd_margin = sd(point_margin),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  rest_difference_performance,
+  digits = 3
+)
+
+ggplot(
+  rest_difference_performance,
+  aes(
+    x = rest_difference,
+    y = mean_margin
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_hline(
+    yintercept = mean(
+      nba_eda_matchups$point_margin
+    ),
+    linetype = "dotted",
+    color = "#D6604D"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    aes(size = games),
+    color = "#2166AC"
+  ) +
+  scale_x_continuous(
+    breaks = -4:4,
+    labels = c(
+      "-4 or less",
+      "-3", "-2", "-1", "0",
+      "1", "2", "3",
+      "4 or more"
+    )
+  ) +
+  labs(
+    title = "Rest Differential and Home Point Margin",
+    subtitle = "Dotted line: overall home advantage",
+    x = "Home minus away rest days",
+    y = "Mean home point margin",
+    size = "Games"
+  )
+```
+
+## Joint Back-to-Back Performance
+
+```{r back-to-back-performance}
+b2b_performance <- nba_eda_matchups |>
+  filter(!is.na(back_to_back_matchup)) |>
+  group_by(back_to_back_matchup) |>
+  summarise(
+    games = n(),
+    home_win_rate = mean(win),
+    mean_margin = mean(point_margin),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_defensive_rating = mean(
+      defensive_rating, na.rm = TRUE
+    ),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(b2b_performance, digits = 3)
+
+ggplot(
+  b2b_performance,
+  aes(
+    x = reorder(
+      back_to_back_matchup,
+      mean_margin
+    ),
+    y = mean_margin,
+    fill = back_to_back_matchup
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(label = round(mean_margin, 2)),
+    vjust = -0.5
+  ) +
+  geom_hline(
+    yintercept = mean(
+      nba_eda_matchups$point_margin
+    ),
+    linetype = "dashed",
+    color = "gray40"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Own only" = "#D6604D",
+      "Opponent only" = "#2166AC",
+      "Both" = "#737373",
+      "Neither" = "#A6A6A6"
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.05, 0.15))
+  ) +
+  labs(
+    title = "Joint Back-to-Back Conditions and Performance",
+    subtitle = "Home-team perspective",
+    x = NULL,
+    y = "Mean home point margin"
+  )
+```
+
+## Joint Rest Conditions
+
+```{r joint-rest-performance}
+joint_rest_performance <- nba_eda_matchups |>
+  filter(
+    !is.na(rest_days),
+    !is.na(opp_rest_days)
+  ) |>
+  mutate(
+    home_rest = pmin(rest_days, 4),
+    away_rest = pmin(opp_rest_days, 4)
+  ) |>
+  group_by(home_rest, away_rest) |>
+  summarise(
+    games = n(),
+    mean_margin = mean(point_margin),
+    home_win_rate = mean(win),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  joint_rest_performance,
+  digits = 3
+)
+
+ggplot(
+  joint_rest_performance,
+  aes(
+    x = factor(away_rest),
+    y = factor(home_rest),
+    fill = mean_margin
+  )
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = paste0(
+      round(mean_margin, 2),
+      "\n(n=", comma(games), ")"
+    )),
+    size = 3.5
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = mean(
+      nba_eda_matchups$point_margin
+    )
+  ) +
+  scale_x_discrete(
+    labels = c("0", "1", "2", "3", "4+")
+  ) +
+  scale_y_discrete(
+    labels = c("0", "1", "2", "3", "4+")
+  ) +
+  labs(
+    title = "Joint Rest Conditions and Home Point Margin",
+    x = "Away-team rest days",
+    y = "Home-team rest days",
+    fill = "Mean margin"
+  ) +
+  coord_equal()
+```
+
+## Continuous Scheduling Exposure and Performance
+
+```{r continuous-scheduling-performance}
+continuous_schedule_variables <- c(
+  "diff_travel_distance_miles",
+  "diff_travel_miles_per_recovery_day",
+  "diff_game_fatigue_hl2",
+  "diff_travel_fatigue_hl2",
+  "diff_circadian_absolute_moderate",
+  "diff_team_expected_player_fatigue_hl2"
+)
+
+continuous_schedule_labels <- c(
+  diff_travel_distance_miles = "Travel distance",
+  diff_travel_miles_per_recovery_day = "Travel per recovery day",
+  diff_game_fatigue_hl2 = "Game fatigue",
+  diff_travel_fatigue_hl2 = "Accumulated travel fatigue",
+  diff_circadian_absolute_moderate = "Circadian burden",
+  diff_team_expected_player_fatigue_hl2 = "Player workload"
+)
+
+continuous_schedule_performance <- nba_eda_matchups |>
+  select(
+    game_id,
+    point_margin,
+    win,
+    net_rating,
+    all_of(continuous_schedule_variables)
+  ) |>
+  pivot_longer(
+    all_of(continuous_schedule_variables),
+    names_to = "metric",
+    values_to = "exposure"
+  ) |>
+  filter(is.finite(exposure)) |>
+  group_by(metric) |>
+  mutate(
+    exposure_group = cut(
+      exposure,
+      breaks = unique(
+        quantile(
+          exposure,
+          probs = seq(0, 1, 0.2)
+        )
+      ),
+      include.lowest = TRUE,
+      labels = FALSE
+    )
+  ) |>
+  group_by(metric, exposure_group) |>
+  summarise(
+    games = n(),
+    minimum_exposure = min(exposure),
+    maximum_exposure = max(exposure),
+    mean_exposure = mean(exposure),
+    mean_margin = mean(point_margin),
+    sd_margin = sd(point_margin),
+    home_win_rate = mean(win),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    metric_label = recode(
+      metric,
+      !!!continuous_schedule_labels
+    )
+  )
+
+knitr::kable(
+  continuous_schedule_performance |>
+    select(-metric),
+  digits = 3
+)
+```
+
+## Continuous Scheduling Performance Profiles
+
+```{r continuous-scheduling-profiles}
+continuous_schedule_performance |>
+  ggplot(
+    aes(
+      x = mean_exposure,
+      y = mean_margin
+    )
+  ) +
+  geom_hline(
+    yintercept = mean(
+      nba_eda_matchups$point_margin
+    ),
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dotted",
+    color = "gray50"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    aes(size = games),
+    color = "#2166AC"
+  ) +
+  facet_wrap(
+    ~ metric_label,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  labs(
+    title = "Relative Scheduling Burden and Performance",
+    subtitle = "Quantile groups; home minus away exposure",
+    x = "Mean relative scheduling burden",
+    y = "Mean home point margin",
+    size = "Games"
+  )
+```
+
+## Weekly Congestion and Performance
+
+```{r weekly-congestion-performance}
+weekly_congestion_performance <- nba_eda_matchups |>
+  filter(!is.na(diff_games_last_7d)) |>
+  mutate(
+    congestion_difference = pmax(
+      -2,
+      pmin(2, diff_games_last_7d)
+    )
+  ) |>
+  group_by(congestion_difference) |>
+  summarise(
+    games = n(),
+    mean_margin = mean(point_margin),
+    sd_margin = sd(point_margin),
+    home_win_rate = mean(win),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  weekly_congestion_performance,
+  digits = 3
+)
+
+ggplot(
+  weekly_congestion_performance,
+  aes(
+    x = congestion_difference,
+    y = mean_margin
+  )
+) +
+  geom_hline(
+    yintercept = mean(
+      nba_eda_matchups$point_margin
+    ),
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    aes(size = games),
+    color = "#2166AC"
+  ) +
+  scale_x_continuous(
+    breaks = -2:2,
+    labels = c(
+      "-2 or less", "-1", "0", "1", "2 or more"
+    )
+  ) +
+  labs(
+    title = "Relative Weekly Congestion and Performance",
+    x = "Home minus away games in previous seven days",
+    y = "Mean home point margin",
+    size = "Games"
+  )
+```
+
+## Scheduling Exposure and Outcome Correlations
+
+```{r scheduling-outcome-correlations}
+scheduling_outcome_variables <- c(
+  "diff_rest_days",
+  "diff_hours_between_games",
+  "diff_games_last_7d",
+  continuous_schedule_variables
+)
+
+scheduling_outcomes <- c(
+  "point_margin",
+  "win",
+  "net_rating",
+  "offensive_rating",
+  "defensive_rating",
+  "effective_field_goal_pct",
+  "turnover_rate"
+)
+
+scheduling_outcome_correlation <- cor(
+  x = as.matrix(
+    nba_eda_matchups |>
+      select(all_of(scheduling_outcome_variables))
+  ),
+  y = as.matrix(
+    nba_eda_matchups |>
+      select(all_of(scheduling_outcomes))
+  ),
+  use = "pairwise.complete.obs",
+  method = "spearman"
+)
+
+knitr::kable(
+  scheduling_outcome_correlation,
+  digits = 4
+)
+
+as.data.frame(
+  as.table(scheduling_outcome_correlation)
+) |>
+  rename(
+    exposure = Var1,
+    outcome = Var2,
+    correlation = Freq
+  ) |>
+  mutate(
+    exposure = recode(
+      as.character(exposure),
+      diff_rest_days = "Rest days",
+      diff_hours_between_games = "Recovery hours",
+      diff_games_last_7d = "Weekly congestion",
+      !!!continuous_schedule_labels
+    ),
+    outcome = gsub("_", " ", outcome)
+  ) |>
+  ggplot(
+    aes(
+      x = outcome,
+      y = exposure,
+      fill = correlation
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = sprintf("%.3f", correlation)),
+    size = 3.5
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0
+  ) +
+  labs(
+    title = "Scheduling and Performance Correlations",
+    subtitle = "Unadjusted Spearman correlations",
+    x = NULL,
+    y = NULL,
+    fill = "Correlation"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+# Nonlinear Scheduling Effects and Interactions
+
+## Travel Distance and Recovery
+
+```{r travel-recovery-interaction}
+travel_recovery_performance <- nba_train_regular |>
+  filter(
+    game_location %in% c("Home", "Away"),
+    as.character(game_id) != "271219001",
+    !is.na(rest_days),
+    !is.na(travel_distance_miles)
+  ) |>
+  mutate(
+    rest_category = factor(
+      case_when(
+        rest_days == 0 ~ "0",
+        rest_days == 1 ~ "1",
+        rest_days == 2 ~ "2",
+        TRUE ~ "3+"
+      ),
+      levels = c("0", "1", "2", "3+")
+    ),
+    distance_category = cut(
+      travel_distance_miles,
+      breaks = c(-Inf, 0, 500, 1000, 1500, Inf),
+      labels = c(
+        "No travel",
+        "1-500",
+        "501-1000",
+        "1001-1500",
+        "1500+"
+      )
+    )
+  ) |>
+  group_by(
+    game_location,
+    rest_category,
+    distance_category
+  ) |>
+  summarise(
+    observations = n(),
+    mean_margin = mean(point_margin),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_defensive_rating = mean(
+      defensive_rating, na.rm = TRUE
+    ),
+    win_rate = mean(win),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  travel_recovery_performance,
+  digits = 3
+)
+
+travel_recovery_performance |>
+  mutate(
+    displayed_margin = if_else(
+      observations >= 50,
+      mean_margin,
+      NA_real_
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = distance_category,
+      y = rest_category,
+      fill = displayed_margin
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = paste0(
+      round(mean_margin, 2),
+      "\n(n=", comma(observations), ")"
+    )),
+    size = 3
+  ) +
+  facet_wrap(~ game_location) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    na.value = "gray85"
+  ) +
+  labs(
+    title = "Travel Distance and Recovery",
+    subtitle = "Cells with fewer than 50 observations are shaded gray",
+    x = "Recent travel distance (miles)",
+    y = "Rest days",
+    fill = "Mean margin"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+## Travel Direction and Recovery
+
+```{r directional-recovery-performance}
+direction_recovery_performance <- nba_train_regular |>
+  filter(
+    game_location %in% c("Home", "Away"),
+    as.character(game_id) != "271219001",
+    !is.na(rest_days),
+    !is.na(timezone_change_hours),
+    timezone_change_hours != 0
+  ) |>
+  mutate(
+    travel_direction = if_else(
+      timezone_change_hours > 0,
+      "Clock advance",
+      "Clock delay"
+    ),
+    rest_category = factor(
+      case_when(
+        rest_days == 0 ~ "0",
+        rest_days == 1 ~ "1",
+        rest_days == 2 ~ "2",
+        TRUE ~ "3+"
+      ),
+      levels = c("0", "1", "2", "3+")
+    )
+  ) |>
+  group_by(
+    game_location,
+    travel_direction,
+    rest_category
+  ) |>
+  summarise(
+    observations = n(),
+    mean_distance = mean(
+      travel_distance_miles,
+      na.rm = TRUE
+    ),
+    mean_timezone_shift = mean(
+      abs(timezone_change_hours)
+    ),
+    mean_margin = mean(point_margin),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    win_rate = mean(win),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  direction_recovery_performance,
+  digits = 3
+)
+
+ggplot(
+  direction_recovery_performance,
+  aes(
+    x = rest_category,
+    y = mean_margin,
+    color = travel_direction,
+    group = travel_direction
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(aes(size = observations)) +
+  facet_wrap(~ game_location) +
+  scale_color_manual(
+    values = c(
+      "Clock advance" = "#D6604D",
+      "Clock delay" = "#2166AC"
+    )
+  ) +
+  labs(
+    title = "Time-Zone Direction and Recovery",
+    x = "Rest days",
+    y = "Mean point margin",
+    color = NULL,
+    size = "Team-games"
+  )
+```
+
+## Rotation Depth and Back-to-Back Performance
+
+```{r rotation-congestion-interaction}
+rotation_congestion_performance <- nba_train_regular |>
+  filter(
+    game_location %in% c("Home", "Away"),
+    as.character(game_id) != "271219001",
+    !is.na(expected_effective_rotation_size),
+    !is.na(back_to_back)
+  ) |>
+  mutate(
+    rotation_group = cut(
+      expected_effective_rotation_size,
+      breaks = unique(
+        quantile(
+          expected_effective_rotation_size,
+          probs = seq(0, 1, 0.25)
+        )
+      ),
+      include.lowest = TRUE,
+      labels = c(
+        "Shallow",
+        "Medium-shallow",
+        "Medium-deep",
+        "Deep"
+      )
+    ),
+    schedule_condition = if_else(
+      back_to_back == 1,
+      "Back-to-back",
+      "Non-back-to-back"
+    )
+  ) |>
+  group_by(
+    game_location,
+    rotation_group,
+    schedule_condition
+  ) |>
+  summarise(
+    observations = n(),
+    mean_rotation = mean(
+      expected_effective_rotation_size
+    ),
+    mean_margin = mean(point_margin),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_defensive_rating = mean(
+      defensive_rating, na.rm = TRUE
+    ),
+    win_rate = mean(win),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  rotation_congestion_performance,
+  digits = 3
+)
+
+ggplot(
+  rotation_congestion_performance,
+  aes(
+    x = rotation_group,
+    y = mean_margin,
+    color = schedule_condition,
+    group = schedule_condition
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(aes(size = observations)) +
+  facet_wrap(~ game_location) +
+  scale_color_manual(
+    values = c(
+      "Back-to-back" = "#D6604D",
+      "Non-back-to-back" = "#2166AC"
+    )
+  ) +
+  labs(
+    title = "Rotation Depth and Back-to-Back Performance",
+    x = "Expected rotation depth quartile",
+    y = "Mean point margin",
+    color = NULL,
+    size = "Team-games"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    )
+  )
+```
+
+## Rotation-Specific Back-to-Back Differences
+
+```{r rotation-specific-b2b-differences}
+rotation_b2b_differences <- rotation_congestion_performance |>
+  select(
+    game_location,
+    rotation_group,
+    schedule_condition,
+    observations,
+    mean_margin
+  ) |>
+  pivot_wider(
+    names_from = schedule_condition,
+    values_from = c(
+      observations,
+      mean_margin
+    )
+  ) |>
+  mutate(
+    margin_difference =
+      `mean_margin_Back-to-back` -
+      `mean_margin_Non-back-to-back`
+  )
+
+knitr::kable(
+  rotation_b2b_differences,
+  digits = 3
+)
+
+ggplot(
+  rotation_b2b_differences,
+  aes(
+    x = rotation_group,
+    y = margin_difference,
+    color = game_location,
+    group = game_location
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Home" = "#2166AC",
+      "Away" = "#D6604D"
+    )
+  ) +
+  labs(
+    title = "Back-to-Back Margin Differences by Rotation Depth",
+    x = "Expected rotation depth quartile",
+    y = "Back-to-back minus non-back-to-back margin",
+    color = "Location"
+  )
+```
+
+# Multicollinearity Assessment
+
+## Scheduling Feature Inventory
+
+```{r scheduling-feature-inventory}
+scheduling_feature_groups <- list(
+  Recovery = c(
+    "rest_days",
+    "hours_between_games",
+    "back_to_back"
+  ),
+  Congestion = c(
+    "games_last_3d",
+    "games_last_5d",
+    "games_last_7d",
+    "games_last_14d",
+    "games_last_30d",
+    "consecutive_playing_days",
+    "three_in_four",
+    "four_in_five",
+    "four_in_six",
+    "five_in_seven"
+  ),
+  Travel = c(
+    "travel_distance_miles",
+    "travel_miles_per_recovery_day",
+    "travel_miles_last_3d",
+    "travel_miles_last_7d",
+    "travel_miles_last_14d",
+    "travel_miles_last_30d",
+    "distance_from_home_miles",
+    "consecutive_games_away_from_base"
+  ),
+  Circadian = c(
+    "absolute_timezone_change",
+    "clock_advance_hours",
+    "clock_delay_hours",
+    "timezone_hours_last_3d",
+    "timezone_hours_last_7d",
+    "timezone_hours_last_14d",
+    "timezone_hours_last_30d",
+    "absolute_home_timezone_difference",
+    "circadian_absolute_symmetric",
+    "circadian_absolute_moderate",
+    "circadian_absolute_strong"
+  ),
+  Dynamic_fatigue = c(
+    "game_fatigue_hl1",
+    "game_fatigue_hl2",
+    "game_fatigue_hl3",
+    "travel_fatigue_hl1",
+    "travel_fatigue_hl2",
+    "travel_fatigue_hl3"
+  ),
+  Player_workload = c(
+    "team_expected_player_minutes_3d",
+    "team_expected_player_minutes_7d",
+    "team_expected_player_minutes_14d",
+    "team_expected_player_minutes_30d",
+    "team_expected_player_fatigue_hl1",
+    "team_expected_player_fatigue_hl2",
+    "team_expected_player_fatigue_hl3",
+    "team_expected_player_recovery_hours",
+    "team_expected_player_b2b"
+  ),
+  Rotation = c(
+    "expected_rotation_players",
+    "expected_rotation_minutes",
+    "expected_rotation_hhi",
+    "expected_effective_rotation_size"
+  )
+)
+
+scheduling_feature_inventory <- enframe(
+  scheduling_feature_groups,
+  name = "group",
+  value = "feature"
+) |>
+  unnest_longer(feature) |>
+  mutate(
+    available = feature %in% names(nba_train_regular)
+  )
+
+knitr::kable(
+  scheduling_feature_inventory |>
+    count(group, available),
+  digits = 3
+)
+
+stopifnot(
+  all(scheduling_feature_inventory$available),
+  !anyDuplicated(scheduling_feature_inventory$feature)
+)
+```
+
+## Feature Variance and Coverage
+
+```{r scheduling-feature-variance}
+collinearity_features <- scheduling_feature_inventory$feature
+
+collinearity_data <- nba_train_regular |>
+  select(all_of(collinearity_features)) |>
+  mutate(
+    across(
+      everything(),
+      as.numeric
+    )
+  )
+
+feature_variance_summary <- collinearity_data |>
+  pivot_longer(
+    everything(),
+    names_to = "feature",
+    values_to = "value"
+  ) |>
+  group_by(feature) |>
+  summarise(
+    observations = sum(is.finite(value)),
+    coverage = mean(is.finite(value)),
+    unique_values = n_distinct(
+      value[is.finite(value)]
+    ),
+    mean = mean(
+      value[is.finite(value)]
+    ),
+    sd = sd(
+      value[is.finite(value)]
+    ),
+    dominant_proportion = if (
+      any(is.finite(value))
+    ) {
+      max(
+        table(value[is.finite(value)])
+      ) / sum(is.finite(value))
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  ) |>
+  left_join(
+    scheduling_feature_inventory |>
+      select(group, feature),
+    by = "feature"
+  ) |>
+  mutate(
+    zero_variance = unique_values <= 1,
+    low_variation = dominant_proportion >= 0.95
+  ) |>
+  arrange(group, desc(dominant_proportion))
+
+knitr::kable(
+  feature_variance_summary,
+  digits = 4
+)
+
+knitr::kable(
+  feature_variance_summary |>
+    filter(zero_variance | low_variation),
+  digits = 4
+)
+```
+
+## Scheduling Correlation Structure
+
+```{r comprehensive-scheduling-correlation}
+nonconstant_schedule_features <-
+  feature_variance_summary |>
+  filter(
+    !zero_variance,
+    is.finite(sd),
+    sd > 0
+  ) |>
+  pull(feature)
+
+collinearity_matrix_data <- collinearity_data |>
+  select(all_of(nonconstant_schedule_features)) |>
+  mutate(
+    across(
+      everything(),
+      ~ replace(.x, !is.finite(.x), NA_real_)
+    )
+  )
+
+schedule_correlation_matrix <- cor(
+  collinearity_matrix_data,
+  use = "pairwise.complete.obs",
+  method = "spearman"
+)
+
+schedule_correlation_pairs <- as.data.frame(
+  as.table(schedule_correlation_matrix)
+) |>
+  rename(
+    feature_1 = Var1,
+    feature_2 = Var2,
+    correlation = Freq
+  ) |>
+  mutate(
+    feature_1 = as.character(feature_1),
+    feature_2 = as.character(feature_2)
+  ) |>
+  filter(feature_1 < feature_2) |>
+  mutate(
+    absolute_correlation = abs(correlation)
+  ) |>
+  left_join(
+    scheduling_feature_inventory |>
+      transmute(
+        feature_1 = feature,
+        group_1 = group
+      ),
+    by = "feature_1"
+  ) |>
+  left_join(
+    scheduling_feature_inventory |>
+      transmute(
+        feature_2 = feature,
+        group_2 = group
+      ),
+    by = "feature_2"
+  ) |>
+  arrange(desc(absolute_correlation))
+
+knitr::kable(
+  schedule_correlation_pairs |>
+    filter(absolute_correlation >= 0.90),
+  digits = 4
+)
+```
+
+## Correlation Heatmap
+
+```{r comprehensive-correlation-heatmap, fig.width=15, fig.height=13}
+feature_order <- scheduling_feature_inventory |>
+  filter(
+    feature %in% nonconstant_schedule_features
+  ) |>
+  pull(feature)
+
+group_boundaries <- scheduling_feature_inventory |>
+  filter(
+    feature %in% nonconstant_schedule_features
+  ) |>
+  count(group, sort = FALSE) |>
+  arrange(
+    match(group, names(scheduling_feature_groups))
+  ) |>
+  mutate(
+    boundary = cumsum(n) + 0.5
+  ) |>
+  pull(boundary)
+
+as.data.frame(
+  as.table(schedule_correlation_matrix)
+) |>
+  rename(
+    feature_1 = Var1,
+    feature_2 = Var2,
+    correlation = Freq
+  ) |>
+  mutate(
+    feature_1 = factor(
+      feature_1,
+      levels = feature_order
+    ),
+    feature_2 = factor(
+      feature_2,
+      levels = feature_order
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = feature_1,
+      y = feature_2,
+      fill = correlation
+    )
+  ) +
+  geom_tile() +
+  geom_vline(
+    xintercept = group_boundaries,
+    linewidth = 0.3,
+    color = "gray30"
+  ) +
+  geom_hline(
+    yintercept = group_boundaries,
+    linewidth = 0.3,
+    color = "gray30"
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  coord_equal() +
+  labs(
+    title = "Scheduling Feature Correlation Structure",
+    subtitle = "Training sample; Spearman correlations",
+    x = NULL,
+    y = NULL,
+    fill = "Correlation"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      hjust = 1,
+      vjust = 0.5,
+      size = 7
+    ),
+    axis.text.y = element_text(size = 7)
+  )
+```
+
+## Between-Group Correlation Summary
+
+```{r scheduling-group-correlations}
+schedule_group_correlations <- schedule_correlation_pairs |>
+  mutate(
+    group_a = pmin(group_1, group_2),
+    group_b = pmax(group_1, group_2)
+  ) |>
+  group_by(group_a, group_b) |>
+  summarise(
+    pairs = n(),
+    mean_absolute_correlation = mean(
+      absolute_correlation, na.rm = TRUE
+    ),
+    median_absolute_correlation = median(
+      absolute_correlation, na.rm = TRUE
+    ),
+    maximum_absolute_correlation = max(
+      absolute_correlation, na.rm = TRUE
+    ),
+    proportion_above_80 = mean(
+      absolute_correlation >= 0.80,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  schedule_group_correlations,
+  digits = 3
+)
+
+bind_rows(
+  schedule_group_correlations,
+  schedule_group_correlations |>
+    filter(group_a != group_b) |>
+    rename(
+      group_temp = group_a,
+      group_a = group_b
+    ) |>
+    rename(group_b = group_temp)
+) |>
+  ggplot(
+    aes(
+      x = group_a,
+      y = group_b,
+      fill = mean_absolute_correlation
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(
+      label = sprintf(
+        "%.2f",
+        mean_absolute_correlation
+      )
+    )
+  ) +
+  scale_fill_gradient(
+    low = "white",
+    high = "#2166AC",
+    limits = c(0, 1)
+  ) +
+  coord_equal() +
+  labs(
+    title = "Scheduling Dimension Redundancy",
+    subtitle = "Mean absolute pairwise Spearman correlation",
+    x = NULL,
+    y = NULL,
+    fill = "Mean absolute\ncorrelation"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+## Numerical Conditioning
+
+```{r scheduling-numerical-conditioning}
+conditioning_summary <- bind_rows(
+  lapply(
+    names(scheduling_feature_groups),
+    function(group_name) {
+
+      selected_features <- intersect(
+        scheduling_feature_groups[[group_name]],
+        nonconstant_schedule_features
+      )
+
+      group_data <- collinearity_matrix_data |>
+        select(all_of(selected_features)) |>
+        drop_na()
+
+      x <- as.matrix(group_data)
+
+      nonconstant <- apply(x, 2, sd) > 0
+      x <- x[, nonconstant, drop = FALSE]
+
+      x_scaled <- scale(x)
+
+      singular_values <- svd(
+        x_scaled,
+        nu = 0,
+        nv = 0
+      )$d
+
+      eigenvalues <- singular_values^2 /
+        (nrow(x_scaled) - 1)
+
+      eigenvalue_weights <- eigenvalues /
+        sum(eigenvalues)
+
+      positive_weights <- eigenvalue_weights[
+        eigenvalue_weights > 0
+      ]
+
+      effective_rank <- exp(
+        -sum(
+          positive_weights *
+            log(positive_weights)
+        )
+      )
+
+      tolerance <- max(dim(x_scaled)) *
+        max(singular_values) *
+        .Machine$double.eps
+
+      numerical_rank <- sum(
+        singular_values > tolerance
+      )
+
+      condition_number <- if (
+        numerical_rank < ncol(x_scaled)
+      ) {
+        Inf
+      } else {
+        max(singular_values) /
+          min(singular_values)
+      }
+
+      tibble(
+        group = group_name,
+        observations = nrow(x_scaled),
+        features = ncol(x_scaled),
+        numerical_rank = numerical_rank,
+        effective_rank = effective_rank,
+        condition_number = condition_number,
+        variance_first_pc = max(
+          eigenvalue_weights
+        )
+      )
+    }
+  )
+)
+
+knitr::kable(
+  conditioning_summary,
+  digits = 3
+)
+```
+
+
+
+# Grouped Principal Component Analysis
+
+## PCA Feature Specification
+
+```{r grouped-pca-feature-specification}
+pca_feature_groups <- list(
+  Competition = c(
+    "hours_between_games",
+    "back_to_back",
+    "games_last_3d",
+    "games_last_7d",
+    "games_last_14d",
+    "games_last_30d",
+    "game_fatigue_hl2"
+  ),
+  Travel = c(
+    "travel_distance_miles",
+    "travel_miles_last_7d",
+    "travel_miles_last_14d",
+    "travel_miles_last_30d",
+    "travel_fatigue_hl2",
+    "distance_from_home_miles"
+  ),
+  Circadian = c(
+    "clock_advance_hours",
+    "clock_delay_hours",
+    "timezone_hours_last_7d",
+    "timezone_hours_last_14d",
+    "timezone_hours_last_30d",
+    "absolute_home_timezone_difference",
+    "circadian_absolute_moderate"
+  ),
+  Player_workload = c(
+    "team_expected_player_minutes_3d",
+    "team_expected_player_minutes_7d",
+    "team_expected_player_minutes_14d",
+    "team_expected_player_minutes_30d",
+    "team_expected_player_fatigue_hl2",
+    "team_expected_player_recovery_hours"
+  )
+)
+
+pca_feature_inventory <- enframe(
+  pca_feature_groups,
+  name = "group",
+  value = "feature"
+) |>
+  unnest_longer(feature)
+
+stopifnot(
+  all(
+    pca_feature_inventory$feature %in%
+      names(nba_train_regular)
+  ),
+  !anyDuplicated(
+    pca_feature_inventory$feature
+  )
+)
+
+knitr::kable(
+  pca_feature_inventory
+)
+```
+
+## PCA Analytical Sample
+
+```{r grouped-pca-sample}
+pca_selected_features <-
+  pca_feature_inventory$feature
+
+nba_pca_sample <- nba_train_regular |>
+  select(
+    game_id,
+    team_id,
+    season,
+    game_location,
+    game_date,
+    rest_days,
+    expected_effective_rotation_size,
+    all_of(pca_selected_features)
+  ) |>
+  filter(
+    as.character(game_id) != "271219001"
+  ) |>
+  mutate(
+    across(
+      all_of(pca_selected_features),
+      ~ replace(.x, !is.finite(.x), NA_real_)
+    )
+  ) |>
+  drop_na(
+    all_of(pca_selected_features)
+  )
+
+pca_sample_summary <- nba_pca_sample |>
+  summarise(
+    observations = n(),
+    unique_games = n_distinct(game_id),
+    seasons = n_distinct(season),
+    teams = n_distinct(team_id),
+    retained_proportion =
+      n() / nrow(nba_train_regular)
+  )
+
+knitr::kable(
+  pca_sample_summary,
+  digits = 4
+)
+
+pca_season_coverage <- nba_train_regular |>
+  count(
+    season,
+    name = "original_observations"
+  ) |>
+  left_join(
+    nba_pca_sample |>
+      count(
+        season,
+        name = "pca_observations"
+      ),
+    by = "season"
+  ) |>
+  mutate(
+    pca_observations = replace_na(
+      pca_observations, 0L
+    ),
+    coverage =
+      pca_observations /
+      original_observations
+  )
+
+knitr::kable(
+  pca_season_coverage,
+  digits = 4
+)
+```
+
+## PCA Variable Transformations
+
+```{r grouped-pca-transformations}
+pca_log_features <- c(
+  "hours_between_games",
+  "team_expected_player_recovery_hours"
+)
+
+nba_pca_transformed <- nba_pca_sample |>
+  mutate(
+    across(
+      all_of(pca_log_features),
+      log1p
+    )
+  )
+
+stopifnot(
+  all(
+    complete.cases(
+      nba_pca_transformed |>
+        select(
+          all_of(pca_selected_features)
+        )
+    )
+  )
+)
+```
+
+## Grouped PCA Estimation
+
+```{r grouped-pca-estimation}
+grouped_pca_models <- lapply(
+  pca_feature_groups,
+  function(features) {
+
+    x <- nba_pca_transformed |>
+      select(all_of(features)) |>
+      as.matrix()
+
+    prcomp(
+      x,
+      center = TRUE,
+      scale. = TRUE
+    )
+  }
+)
+
+pca_variance_summary <- imap_dfr(
+  grouped_pca_models,
+  function(model, group_name) {
+
+    eigenvalues <- model$sdev^2
+
+    proportions <-
+      eigenvalues / sum(eigenvalues)
+
+    tibble(
+      group = group_name,
+      component = seq_along(eigenvalues),
+      eigenvalue = eigenvalues,
+      explained_variance = proportions,
+      cumulative_variance =
+        cumsum(proportions)
+    )
+  }
+)
+
+knitr::kable(
+  pca_variance_summary,
+  digits = 4
+)
+```
+
+## Scree Plots
+
+```{r grouped-pca-scree}
+ggplot(
+  pca_variance_summary,
+  aes(
+    x = component,
+    y = explained_variance
+  )
+) +
+  geom_col(
+    fill = "#2166AC",
+    width = 0.65
+  ) +
+  geom_line(
+    color = "#D6604D",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    color = "#D6604D",
+    size = 2
+  ) +
+  facet_wrap(
+    ~ group,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Grouped PCA Scree Plots",
+    x = "Principal component",
+    y = "Explained variance"
+  )
+```
+
+## Cumulative Explained Variance
+
+```{r grouped-pca-cumulative-variance}
+ggplot(
+  pca_variance_summary,
+  aes(
+    x = component,
+    y = cumulative_variance,
+    color = group
+  )
+) +
+  geom_hline(
+    yintercept = c(0.70, 0.80, 0.90),
+    linetype = "dashed",
+    color = "gray65"
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  scale_y_continuous(
+    labels = percent,
+    limits = c(0, 1)
+  ) +
+  scale_x_continuous(
+    breaks = 1:max(
+      pca_variance_summary$component
+    )
+  ) +
+  labs(
+    title = "Cumulative Explained Variance",
+    x = "Number of components",
+    y = "Cumulative variance",
+    color = "Scheduling dimension"
+  )
+```
+
+## Component Retention Assessment
+
+```{r grouped-pca-retention}
+pca_retention_summary <- pca_variance_summary |>
+  group_by(group) |>
+  summarise(
+    original_features = n(),
+    kaiser_components = sum(
+      eigenvalue > 1
+    ),
+    components_70 = which(
+      cumulative_variance >= 0.70
+    )[1],
+    components_80 = which(
+      cumulative_variance >= 0.80
+    )[1],
+    components_90 = which(
+      cumulative_variance >= 0.90
+    )[1],
+    first_component_variance =
+      first(explained_variance),
+    first_two_variance =
+      sum(head(explained_variance, 2)),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pca_retention_summary,
+  digits = 4
+)
+```
+
+## Principal Component Loadings
+
+```{r grouped-pca-loadings}
+pca_loading_summary <- imap_dfr(
+  grouped_pca_models,
+  function(model, group_name) {
+
+    as.data.frame(model$rotation) |>
+      rownames_to_column("feature") |>
+      pivot_longer(
+        -feature,
+        names_to = "component",
+        values_to = "loading"
+      ) |>
+      mutate(
+        group = group_name
+      )
+  }
+)
+
+knitr::kable(
+  pca_loading_summary |>
+    filter(
+      component %in% c("PC1", "PC2", "PC3")
+    ) |>
+    pivot_wider(
+      names_from = component,
+      values_from = loading
+    ),
+  digits = 4
+)
+```
+
+## Principal Component Loading Structure
+
+```{r grouped-pca-loading-heatmap, fig.width=12, fig.height=10}
+pca_loading_summary |>
+  filter(
+    component %in% c("PC1", "PC2", "PC3")
+  ) |>
+  ggplot(
+    aes(
+      x = component,
+      y = feature,
+      fill = loading
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = sprintf("%.2f", loading)),
+    size = 3.5
+  ) +
+  facet_wrap(
+    ~ group,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  labs(
+    title = "Grouped Principal Component Loadings",
+    x = NULL,
+    y = NULL,
+    fill = "Loading"
+  )
+```
+
+## Retained Principal Components
+
+```{r retained-pca-components}
+pca_retained_components <- c(
+  Competition = 2L,
+  Travel = 2L,
+  Circadian = 3L,
+  Player_workload = 2L
+)
+
+# Orient overall travel burden positively
+
+grouped_pca_models$Travel$rotation[, 1] <-
+  -grouped_pca_models$Travel$rotation[, 1]
+
+grouped_pca_models$Travel$x[, 1] <-
+  -grouped_pca_models$Travel$x[, 1]
+
+pca_score_blocks <- imap(
+  grouped_pca_models,
+  function(model, group_name) {
+
+    k <- pca_retained_components[[group_name]]
+
+    scores <- model$x[
+      ,
+      seq_len(k),
+      drop = FALSE
+    ]
+
+    colnames(scores) <- paste0(
+      group_name,
+      "_PC",
+      seq_len(k)
+    )
+
+    as_tibble(scores)
+  }
+)
+
+pca_scores <- bind_cols(
+  nba_pca_sample |>
+    select(
+      game_id,
+      team_id,
+      season,
+      game_location,
+      game_date,
+      rest_days,
+      expected_effective_rotation_size
+    ),
+  bind_cols(pca_score_blocks)
+)
+
+pca_score_variables <- names(
+  bind_cols(pca_score_blocks)
+)
+
+stopifnot(
+  nrow(pca_scores) == nrow(nba_pca_sample),
+  length(pca_score_variables) == 9,
+  !anyDuplicated(
+    pca_scores[c("game_id", "team_id")]
+  )
+)
+
+knitr::kable(
+  head(
+    pca_scores |>
+      select(
+        all_of(pca_score_variables)
+      )
+  ),
+  digits = 3
+)
+```
+
+## Component Variance Retention
+
+```{r retained-pca-variance}
+pca_retained_variance <- pca_variance_summary |>
+  mutate(
+    retained =
+      component <=
+      pca_retained_components[group]
+  ) |>
+  group_by(group) |>
+  summarise(
+    original_features = n(),
+    retained_components = sum(retained),
+    retained_eigenvalues = sum(
+      eigenvalue[retained]
+    ),
+    total_eigenvalues = sum(eigenvalue),
+    retained_variance =
+      retained_eigenvalues /
+      total_eigenvalues,
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pca_retained_variance,
+  digits = 4
+)
+
+pca_retained_variance |>
+  summarise(
+    original_features = sum(
+      original_features
+    ),
+    retained_components = sum(
+      retained_components
+    ),
+    dimension_reduction =
+      1 - retained_components /
+      original_features,
+    overall_retained_variance =
+      sum(retained_eigenvalues) /
+      sum(total_eigenvalues)
+  ) |>
+  knitr::kable(digits = 4)
+```
+
+## Component Correlation Structure
+
+```{r pca-score-correlations}
+pca_score_correlation <- pca_scores |>
+  select(all_of(pca_score_variables)) |>
+  cor(method = "pearson")
+
+knitr::kable(
+  pca_score_correlation,
+  digits = 3
+)
+
+as.data.frame(
+  as.table(pca_score_correlation)
+) |>
+  rename(
+    component_1 = Var1,
+    component_2 = Var2,
+    correlation = Freq
+  ) |>
+  ggplot(
+    aes(
+      x = component_1,
+      y = component_2,
+      fill = correlation
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(
+      label = sprintf(
+        "%.2f",
+        correlation
+      )
+    ),
+    size = 3.5
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  coord_equal() +
+  labs(
+    title = "Grouped PCA Component Correlations",
+    x = NULL,
+    y = NULL,
+    fill = "Correlation"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+## Historical Component Trends
+
+```{r pca-historical-trends}
+pca_primary_components <- c(
+  "Competition_PC1",
+  "Travel_PC1",
+  "Circadian_PC1",
+  "Player_workload_PC1"
+)
+
+pca_historical_trends <- pca_scores |>
+  mutate(
+    across(
+      all_of(pca_primary_components),
+      ~ .x / sd(.x)
+    )
+  ) |>
+  group_by(season) |>
+  summarise(
+    across(
+      all_of(pca_primary_components),
+      mean
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  pca_historical_trends,
+  digits = 3
+)
+
+pca_historical_trends |>
+  pivot_longer(
+    -season,
+    names_to = "component",
+    values_to = "mean_score"
+  ) |>
+  ggplot(
+    aes(
+      x = season,
+      y = mean_score
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(
+    color = "#2166AC",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    color = "#2166AC",
+    size = 2
+  ) +
+  facet_wrap(
+    ~ component,
+    ncol = 2
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 2)
+  ) +
+  labs(
+    title = "Historical Scheduling Component Trends",
+    subtitle = "Standardized principal component scores",
+    x = "Season",
+    y = "Mean standardized score"
+  )
+```
+
+## Relative Component Scores and Performance
+
+```{r relative-pca-performance}
+opponent_pca_scores <- pca_scores |>
+  select(
+    game_id,
+    team_id,
+    all_of(pca_score_variables)
+  ) |>
+  rename(
+    opponent_id = team_id
+  ) |>
+  rename_with(
+    ~ paste0("opp_", .x),
+    all_of(pca_score_variables)
+  )
+
+nba_pca_matchups <- nba_eda_matchups |>
+  select(
+    game_id,
+    team_id,
+    opponent_id,
+    season,
+    point_margin,
+    win,
+    net_rating
+  ) |>
+  inner_join(
+    pca_scores |>
+      select(
+        game_id,
+        team_id,
+        all_of(pca_score_variables)
+      ),
+    by = c("game_id", "team_id"),
+    relationship = "one-to-one"
+  ) |>
+  inner_join(
+    opponent_pca_scores,
+    by = c("game_id", "opponent_id"),
+    relationship = "one-to-one"
+  )
+
+for (feature in pca_score_variables) {
+
+  difference_name <- paste0("diff_", feature)
+  opponent_name <- paste0("opp_", feature)
+
+  nba_pca_matchups[[difference_name]] <-
+    nba_pca_matchups[[feature]] -
+    nba_pca_matchups[[opponent_name]]
+}
+
+pca_difference_variables <- paste0(
+  "diff_",
+  pca_score_variables
+)
+
+stopifnot(
+  !anyDuplicated(nba_pca_matchups$game_id)
+)
+
+pca_performance_correlation <- cor(
+  as.matrix(
+    nba_pca_matchups |>
+      select(
+        all_of(pca_difference_variables)
+      )
+  ),
+  as.matrix(
+    nba_pca_matchups |>
+      select(
+        point_margin,
+        win,
+        net_rating
+      )
+  ),
+  use = "pairwise.complete.obs",
+  method = "spearman"
+)
+
+knitr::kable(
+  pca_performance_correlation,
+  digits = 4
+)
+```
+
+## Temporal Loading Stability
+
+```{r pca-temporal-stability}
+pca_stability_periods <- list(
+  Early = 2006:2012,
+  Late = 2013:2020
+)
+
+pca_temporal_stability <- imap_dfr(
+  pca_feature_groups,
+  function(features, group_name) {
+
+    reference_model <-
+      grouped_pca_models[[group_name]]
+
+    k <- pca_retained_components[[group_name]]
+
+    reference_loadings <-
+      reference_model$rotation[
+        ,
+        seq_len(k),
+        drop = FALSE
+      ]
+
+    imap_dfr(
+      pca_stability_periods,
+      function(seasons, period_name) {
+
+        x <- nba_pca_transformed |>
+          filter(season %in% seasons) |>
+          select(all_of(features)) |>
+          as.matrix()
+
+        x_scaled <- scale(
+          x,
+          center = reference_model$center,
+          scale = reference_model$scale
+        )
+
+        period_model <- prcomp(
+          x_scaled,
+          center = TRUE,
+          scale. = FALSE
+        )
+
+        period_loadings <-
+          period_model$rotation[
+            ,
+            seq_len(k),
+            drop = FALSE
+          ]
+
+        alignment <- crossprod(
+          reference_loadings,
+          period_loadings
+        )
+
+        subspace_similarity <- svd(
+          alignment,
+          nu = 0,
+          nv = 0
+        )$d
+
+        tibble(
+          group = group_name,
+          period = period_name,
+          observations = nrow(x),
+          component = seq_len(k),
+          absolute_loading_similarity =
+            abs(diag(alignment)),
+          mean_subspace_similarity =
+            mean(subspace_similarity),
+          minimum_subspace_similarity =
+            min(subspace_similarity)
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  pca_temporal_stability,
+  digits = 4
+)
+```
+
+# Scheduling Archetypes
+
+## Clustering Feature Representations
+
+```{r clustering-representations}
+clustering_primary_matrix <- pca_scores |>
+  select(all_of(pca_primary_components)) |>
+  as.matrix() |>
+  scale()
+
+clustering_grouped_matrix <- pca_scores |>
+  select(all_of(pca_score_variables)) |>
+  as.matrix() |>
+  scale()
+
+clustering_second_pca <- prcomp(
+  clustering_grouped_matrix,
+  center = FALSE,
+  scale. = FALSE
+)
+
+second_pca_variance <-
+  clustering_second_pca$sdev^2 /
+  sum(clustering_second_pca$sdev^2)
+
+second_pca_components <- which(
+  cumsum(second_pca_variance) >= 0.80
+)[1]
+
+clustering_second_matrix <-
+  clustering_second_pca$x[
+    ,
+    seq_len(second_pca_components),
+    drop = FALSE
+  ]
+
+clustering_representations <- list(
+  Primary = clustering_primary_matrix,
+  Grouped = clustering_grouped_matrix,
+  Second_stage = clustering_second_matrix
+)
+
+clustering_representation_summary <- imap_dfr(
+  clustering_representations,
+  function(x, representation_name) {
+
+    tibble(
+      representation = representation_name,
+      observations = nrow(x),
+      dimensions = ncol(x),
+      total_variance = sum(
+        apply(x, 2, var)
+      )
+    )
+  }
+)
+
+knitr::kable(
+  clustering_representation_summary,
+  digits = 4
+)
+
+knitr::kable(
+  tibble(
+    component = seq_along(second_pca_variance),
+    explained_variance = second_pca_variance,
+    cumulative_variance = cumsum(
+      second_pca_variance
+    )
+  ),
+  digits = 4
+)
+```
+
+## Second-Stage PCA Loadings
+
+```{r clustering-second-pca-loadings}
+second_pca_loadings <- as.data.frame(
+  clustering_second_pca$rotation[
+    ,
+    seq_len(second_pca_components),
+    drop = FALSE
+  ]
+) |>
+  rownames_to_column("component")
+
+knitr::kable(
+  second_pca_loadings,
+  digits = 3
+)
+```
+
+## Clustering Evaluation Sample
+
+```{r clustering-evaluation-sample}
+set.seed(534)
+
+clustering_sample_index <- sample.int(
+  nrow(pca_scores),
+  size = min(3000L, nrow(pca_scores)),
+  replace = FALSE
+)
+
+stopifnot(
+  requireNamespace("cluster", quietly = TRUE),
+  all(
+    vapply(
+      clustering_representations,
+      nrow,
+      integer(1)
+    ) == nrow(pca_scores)
+  ),
+  all(
+    vapply(
+      clustering_representations,
+      function(x) all(is.finite(x)),
+      logical(1)
+    )
+  )
+)
+
+clustering_candidate_k <- 2:8
+
+clustering_sample_summary <- tibble(
+  full_sample = nrow(pca_scores),
+  evaluation_sample = length(
+    clustering_sample_index
+  ),
+  candidate_minimum = min(
+    clustering_candidate_k
+  ),
+  candidate_maximum = max(
+    clustering_candidate_k
+  )
+)
+
+knitr::kable(clustering_sample_summary)
+```
+
+## K-Means Model Estimation
+
+```{r clustering-kmeans-estimation}
+set.seed(534)
+
+clustering_kmeans_models <- imap(
+  clustering_representations,
+  function(x, representation_name) {
+
+    models <- lapply(
+      clustering_candidate_k,
+      function(k) {
+
+        kmeans(
+          x,
+          centers = k,
+          nstart = 25,
+          iter.max = 100
+        )
+      }
+    )
+
+    names(models) <- as.character(
+      clustering_candidate_k
+    )
+
+    models
+  }
+)
+```
+
+## K-Means Cluster Evaluation
+```{r clustering-kmeans-evaluation}
+clustering_kmeans_evaluation <- imap_dfr(
+  clustering_kmeans_models,
+  function(models, representation_name) {
+
+    x <- clustering_representations[[representation_name]]
+
+    evaluation_distance <- dist(
+      x[
+        clustering_sample_index,
+        ,
+        drop = FALSE
+      ]
+    )
+
+    imap_dfr(
+      models,
+      function(model, k_name) {
+
+        evaluation_clusters <- model$cluster[
+          clustering_sample_index
+        ]
+
+        silhouette_result <- cluster::silhouette(
+          evaluation_clusters,
+          evaluation_distance
+        )
+
+        tibble(
+          representation = representation_name,
+          clusters = as.integer(k_name),
+          within_ss = model$tot.withinss,
+          between_variance =
+            model$betweenss / model$totss,
+          mean_silhouette = mean(
+            silhouette_result[, 3]
+          ),
+          negative_silhouette = mean(
+            silhouette_result[, 3] < 0
+          ),
+          minimum_cluster_size = min(
+            model$size
+          ),
+          maximum_cluster_size = max(
+            model$size
+          ),
+          minimum_cluster_proportion =
+            min(model$size) /
+            length(model$cluster)
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  clustering_kmeans_evaluation,
+  digits = 4
+)
+```
+
+## K-Means Evaluation Profiles
+
+```{r clustering-kmeans-evaluation-plots}
+clustering_kmeans_evaluation |>
+  select(
+    representation,
+    clusters,
+    between_variance,
+    mean_silhouette,
+    negative_silhouette,
+    minimum_cluster_proportion
+  ) |>
+  pivot_longer(
+    cols = -c(representation, clusters),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      between_variance = "Between-cluster variance",
+      mean_silhouette = "Mean silhouette",
+      negative_silhouette = "Negative silhouette proportion",
+      minimum_cluster_proportion = "Smallest cluster proportion"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = clusters,
+      y = value,
+      color = representation
+    )
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.5) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_x_continuous(
+    breaks = clustering_candidate_k
+  ) +
+  labs(
+    title = "K-Means Scheduling Archetype Evaluation",
+    x = "Number of clusters",
+    y = NULL,
+    color = "Representation"
+  )
+```
+
+## Candidate Cluster Solutions
+
+```{r clustering-kmeans-candidates}
+clustering_kmeans_candidates <-
+  clustering_kmeans_evaluation |>
+  group_by(representation) |>
+  slice_max(
+    mean_silhouette,
+    n = 3,
+    with_ties = FALSE
+  ) |>
+  ungroup() |>
+  arrange(
+    representation,
+    desc(mean_silhouette)
+  )
+
+knitr::kable(
+  clustering_kmeans_candidates,
+  digits = 4
+)
+```
+
+## Alternative Clustering Algorithms
+
+```{r alternative-clustering-preparation}
+clustering_comparison_matrix <-
+  clustering_primary_matrix[
+    clustering_sample_index,
+    ,
+    drop = FALSE
+  ]
+
+clustering_comparison_distance <- dist(
+  clustering_comparison_matrix
+)
+
+clustering_comparison_k <- 2:4
+
+if (!requireNamespace("mclust", quietly = TRUE)) {
+  install.packages("mclust")
+}
+
+stopifnot(
+  requireNamespace("mclust", quietly = TRUE),
+  all(is.finite(clustering_comparison_matrix))
+)
+```
+
+## Ward Hierarchical Clustering
+
+```{r ward-clustering-estimation}
+ward_clustering_model <- hclust(
+  clustering_comparison_distance,
+  method = "ward.D2"
+)
+
+ward_cluster_assignments <- lapply(
+  clustering_comparison_k,
+  function(k) {
+    cutree(
+      ward_clustering_model,
+      k = k
+    )
+  }
+)
+
+names(ward_cluster_assignments) <-
+  as.character(clustering_comparison_k)
+```
+
+## Ward Dendrogram
+
+```{r ward-clustering-dendrogram, fig.width=12, fig.height=6}
+plot(
+  ward_clustering_model,
+  labels = FALSE,
+  hang = -1,
+  main = "Ward Hierarchical Scheduling Clustering",
+  xlab = "Team-game observations",
+  sub = "",
+  ylab = "Merge height"
+)
+
+rect.hclust(
+  ward_clustering_model,
+  k = 3,
+  border = c(
+    "#2166AC",
+    "#D6604D",
+    "#43936C"
+  )
+)
+```
+
+## Comparable K-Means Models
+
+```{r comparable-kmeans-estimation}
+set.seed(534)
+
+comparison_kmeans_models <- lapply(
+  clustering_comparison_k,
+  function(k) {
+
+    kmeans(
+      clustering_comparison_matrix,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+  }
+)
+
+names(comparison_kmeans_models) <-
+  as.character(clustering_comparison_k)
+```
+
+## Gaussian Mixture Models
+
+```{r gaussian-mixture-estimation}
+library(mclust)
+
+set.seed(534)
+
+clustering_gmm_models <- lapply(
+  clustering_comparison_k,
+  function(k) {
+
+    Mclust(
+      clustering_comparison_matrix,
+      G = k,
+      verbose = FALSE
+    )
+  }
+)
+
+names(clustering_gmm_models) <-
+  as.character(clustering_comparison_k)
+
+gmm_model_summary <- imap_dfr(
+  clustering_gmm_models,
+  function(model, k_name) {
+
+    tibble(
+      components = model$G,
+      covariance_model = model$modelName,
+      log_likelihood = model$loglik,
+      parameters = model$df,
+      BIC = model$bic,
+      ICL = model$icl,
+      mean_uncertainty = mean(
+        model$uncertainty
+      ),
+      high_uncertainty = mean(
+        model$uncertainty > 0.20
+      )
+    )
+  }
+)
+
+knitr::kable(
+  gmm_model_summary,
+  digits = 4
+)
+```
+
+## Common Algorithm Evaluation
+
+```{r common-clustering-evaluation}
+clustering_algorithm_assignments <- list(
+  Kmeans = lapply(
+    comparison_kmeans_models,
+    function(model) model$cluster
+  ),
+  Ward = ward_cluster_assignments,
+  GMM = lapply(
+    clustering_gmm_models,
+    function(model) model$classification
+  )
+)
+
+clustering_algorithm_evaluation <- imap_dfr(
+  clustering_algorithm_assignments,
+  function(models, algorithm_name) {
+
+    imap_dfr(
+      models,
+      function(assignments, k_name) {
+
+        silhouette_result <- cluster::silhouette(
+          assignments,
+          clustering_comparison_distance
+        )
+
+        cluster_sizes <- table(assignments)
+
+        tibble(
+          algorithm = algorithm_name,
+          clusters = as.integer(k_name),
+          mean_silhouette = mean(
+            silhouette_result[, 3]
+          ),
+          negative_silhouette = mean(
+            silhouette_result[, 3] < 0
+          ),
+          minimum_cluster_size = min(
+            cluster_sizes
+          ),
+          maximum_cluster_size = max(
+            cluster_sizes
+          ),
+          minimum_cluster_proportion =
+            min(cluster_sizes) /
+            length(assignments)
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  clustering_algorithm_evaluation,
+  digits = 4
+)
+```
+
+## Algorithm Evaluation Profiles
+
+```{r clustering-algorithm-evaluation-plots}
+clustering_algorithm_evaluation |>
+  select(
+    algorithm,
+    clusters,
+    mean_silhouette,
+    negative_silhouette,
+    minimum_cluster_proportion
+  ) |>
+  pivot_longer(
+    -c(algorithm, clusters),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      mean_silhouette = "Mean silhouette",
+      negative_silhouette = "Negative silhouette proportion",
+      minimum_cluster_proportion = "Smallest cluster proportion"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = clusters,
+      y = value,
+      color = algorithm
+    )
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y"
+  ) +
+  scale_x_continuous(
+    breaks = clustering_comparison_k
+  ) +
+  labs(
+    title = "Scheduling Clustering Algorithm Comparison",
+    x = "Number of clusters",
+    y = NULL,
+    color = "Algorithm"
+  )
+```
+
+## Agreement Between Clustering Algorithms
+
+```{r clustering-algorithm-agreement}
+clustering_algorithm_pairs <- combn(
+  names(clustering_algorithm_assignments),
+  2,
+  simplify = FALSE
+)
+
+clustering_algorithm_agreement <- map_dfr(
+  clustering_comparison_k,
+  function(k) {
+
+    map_dfr(
+      clustering_algorithm_pairs,
+      function(pair) {
+
+        assignments_a <-
+          clustering_algorithm_assignments[[pair[1]]][[as.character(k)]]
+
+        assignments_b <-
+          clustering_algorithm_assignments[[pair[2]]][[as.character(k)]]
+
+        tibble(
+          clusters = k,
+          algorithm_1 = pair[1],
+          algorithm_2 = pair[2],
+          adjusted_rand_index =
+            mclust::adjustedRandIndex(
+              assignments_a,
+              assignments_b
+            )
+        )
+      }
+    )
+  }
+)
+
+knitr::kable(
+  clustering_algorithm_agreement,
+  digits = 4
+)
+
+clustering_algorithm_agreement |>
+  mutate(
+    comparison = paste(
+      algorithm_1,
+      algorithm_2,
+      sep = " vs. "
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = clusters,
+      y = adjusted_rand_index,
+      color = comparison
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  scale_x_continuous(
+    breaks = clustering_comparison_k
+  ) +
+  labs(
+    title = "Agreement Between Clustering Algorithms",
+    x = "Number of clusters",
+    y = "Adjusted Rand index",
+    color = NULL
+  )
+```
+
+
+## Reference Clustering Solution
+
+```{r reference-clustering-solution}
+reference_cluster_k <- 3L
+
+reference_cluster_model <-
+  clustering_kmeans_models[["Primary"]][["3"]]
+
+reference_cluster_assignments <-
+  reference_cluster_model$cluster
+
+reference_cluster_centers <-
+  reference_cluster_model$centers
+
+reference_cluster_summary <- tibble(
+  cluster = seq_len(reference_cluster_k),
+  observations = reference_cluster_model$size,
+  proportion =
+    observations / sum(observations)
+)
+
+knitr::kable(
+  reference_cluster_summary,
+  digits = 4
+)
+
+knitr::kable(
+  as.data.frame(reference_cluster_centers) |>
+    rownames_to_column("cluster"),
+  digits = 3
+)
+```
+
+## Cluster Assignment Function
+
+```{r cluster-assignment-function}
+assign_nearest_cluster <- function(x, centers) {
+
+  distances <- vapply(
+    seq_len(nrow(centers)),
+    function(j) {
+
+      centered <- sweep(
+        x,
+        2,
+        centers[j, ],
+        FUN = "-"
+      )
+
+      rowSums(centered^2)
+    },
+    numeric(nrow(x))
+  )
+
+  max.col(
+    -distances,
+    ties.method = "first"
+  )
+}
+
+stopifnot(
+  identical(
+    as.integer(
+      assign_nearest_cluster(
+        clustering_primary_matrix,
+        reference_cluster_centers
+      )
+    ),
+    as.integer(
+      reference_cluster_assignments
+    )
+  )
+)
+```
+
+## Subsampling Stability
+
+```{r clustering-subsampling-stability}
+set.seed(534)
+
+clustering_stability_repetitions <- 50L
+
+clustering_stability_results <- map_dfr(
+  seq_len(clustering_stability_repetitions),
+  function(iteration) {
+
+    index <- sample.int(
+      nrow(clustering_primary_matrix),
+      size = floor(
+        0.80 * nrow(clustering_primary_matrix)
+      ),
+      replace = FALSE
+    )
+
+    fitted_model <- kmeans(
+      clustering_primary_matrix[
+        index,
+        ,
+        drop = FALSE
+      ],
+      centers = reference_cluster_k,
+      nstart = 10,
+      iter.max = 100
+    )
+
+    omitted_index <- setdiff(
+      seq_len(nrow(clustering_primary_matrix)),
+      index
+    )
+
+    predicted_clusters <- assign_nearest_cluster(
+      clustering_primary_matrix[
+        omitted_index,
+        ,
+        drop = FALSE
+      ],
+      fitted_model$centers
+    )
+
+    tibble(
+      repetition = iteration,
+      training_observations = length(index),
+      evaluation_observations = length(
+        omitted_index
+      ),
+      adjusted_rand_index =
+        mclust::adjustedRandIndex(
+          reference_cluster_assignments[
+            omitted_index
+          ],
+          predicted_clusters
+        )
+    )
+  }
+)
+
+clustering_stability_summary <-
+  clustering_stability_results |>
+  summarise(
+    repetitions = n(),
+    mean_ari = mean(adjusted_rand_index),
+    sd_ari = sd(adjusted_rand_index),
+    minimum_ari = min(adjusted_rand_index),
+    p05_ari = quantile(
+      adjusted_rand_index, 0.05
+    ),
+    median_ari = median(adjusted_rand_index),
+    p95_ari = quantile(
+      adjusted_rand_index, 0.95
+    ),
+    maximum_ari = max(adjusted_rand_index)
+  )
+
+knitr::kable(
+  clustering_stability_summary,
+  digits = 4
+)
+
+ggplot(
+  clustering_stability_results,
+  aes(x = adjusted_rand_index)
+) +
+  geom_histogram(
+    bins = 20,
+    fill = "#2166AC",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = mean(
+      clustering_stability_results$adjusted_rand_index
+    ),
+    color = "#D6604D",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "K-Means Subsampling Stability",
+    subtitle = "50 repetitions; evaluation on omitted observations",
+    x = "Adjusted Rand index",
+    y = "Repetitions"
+  )
+```
+
+## Historical Season Sensitivity
+
+```{r clustering-season-sensitivity}
+clustering_season_specifications <- list(
+  Exclude_2012 = setdiff(
+    train_seasons, 2012
+  ),
+  Exclude_2020 = setdiff(
+    train_seasons, 2020
+  ),
+  Exclude_both = setdiff(
+    train_seasons, c(2012, 2020)
+  ),
+  Early = 2006:2012,
+  Late = 2013:2020
+)
+
+set.seed(534)
+
+clustering_season_stability <- imap_dfr(
+  clustering_season_specifications,
+  function(seasons, specification) {
+
+    index <- which(
+      pca_scores$season %in% seasons
+    )
+
+    fitted_model <- kmeans(
+      clustering_primary_matrix[
+        index,
+        ,
+        drop = FALSE
+      ],
+      centers = reference_cluster_k,
+      nstart = 25,
+      iter.max = 100
+    )
+
+    evaluation_index <- setdiff(
+      seq_len(nrow(clustering_primary_matrix)),
+      index
+    )
+
+    predictions <- assign_nearest_cluster(
+      clustering_primary_matrix[
+        evaluation_index,
+        ,
+        drop = FALSE
+      ],
+      fitted_model$centers
+    )
+
+    tibble(
+      specification = specification,
+      training_observations = length(index),
+      evaluation_observations = length(
+        evaluation_index
+      ),
+      adjusted_rand_index =
+        mclust::adjustedRandIndex(
+          reference_cluster_assignments[
+            evaluation_index
+          ],
+          predictions
+        )
+    )
+  }
+)
+
+knitr::kable(
+  clustering_season_stability,
+  digits = 4
+)
+```
+
+## Scheduling Archetype Profiles
+
+```{r scheduling-archetype-profiles}
+nba_archetypes <- pca_scores |>
+  mutate(
+    archetype = factor(
+      reference_cluster_assignments
+    )
+  )
+
+archetype_component_profiles <- nba_archetypes |>
+  mutate(
+    across(
+      all_of(pca_primary_components),
+      ~ as.numeric(scale(.x))
+    )
+  ) |>
+  group_by(archetype) |>
+  summarise(
+    observations = n(),
+    across(
+      all_of(pca_primary_components),
+      mean
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  archetype_component_profiles,
+  digits = 3
+)
+
+archetype_component_profiles |>
+  select(-observations) |>
+  pivot_longer(
+    -archetype,
+    names_to = "dimension",
+    values_to = "mean_score"
+  ) |>
+  mutate(
+    dimension = recode(
+      dimension,
+      Competition_PC1 = "Competition",
+      Travel_PC1 = "Travel",
+      Circadian_PC1 = "Circadian",
+      Player_workload_PC1 = "Player workload"
+    )
+  ) |>
+  ggplot(
+    aes(
+      x = dimension,
+      y = archetype,
+      fill = mean_score
+    )
+  ) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = sprintf("%.2f", mean_score)),
+    size = 4.5
+  ) +
+  scale_fill_gradient2(
+    low = "#D6604D",
+    mid = "white",
+    high = "#2166AC",
+    midpoint = 0
+  ) +
+  labs(
+    title = "Scheduling Archetype Profiles",
+    subtitle = "Mean standardized component scores",
+    x = NULL,
+    y = "Archetype",
+    fill = "Mean score"
+  )
+```
+
+## Archetype Characteristics in Original Units
+
+```{r archetype-original-characteristics}
+archetype_original_features <- c(
+  "rest_days",
+  "back_to_back",
+  "games_last_7d",
+  "games_last_30d",
+  "travel_distance_miles",
+  "travel_miles_last_7d",
+  "distance_from_home_miles",
+  "absolute_timezone_change",
+  "circadian_absolute_moderate",
+  "game_fatigue_hl2",
+  "travel_fatigue_hl2",
+  "team_expected_player_minutes_7d",
+  "team_expected_player_fatigue_hl2",
+  "expected_effective_rotation_size"
+)
+
+nba_archetype_characteristics <- nba_archetypes |>
+  select(
+    game_id,
+    team_id,
+    archetype
+  ) |>
+  inner_join(
+    nba_train_regular |>
+      select(
+        game_id,
+        team_id,
+        season,
+        game_location,
+        point_margin,
+        win,
+        offensive_rating,
+        defensive_rating,
+        net_rating,
+        all_of(archetype_original_features)
+      ),
+    by = c("game_id", "team_id"),
+    relationship = "one-to-one"
+  )
+
+stopifnot(
+  nrow(nba_archetype_characteristics) ==
+    nrow(nba_archetypes)
+)
+
+archetype_original_profiles <-
+  nba_archetype_characteristics |>
+  group_by(archetype) |>
+  summarise(
+    observations = n(),
+    home_proportion = mean(
+      game_location == "Home"
+    ),
+    away_proportion = mean(
+      game_location == "Away"
+    ),
+    across(
+      all_of(archetype_original_features),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  archetype_original_profiles |>
+    pivot_longer(
+      -archetype,
+      names_to = "metric",
+      values_to = "value"
+    ) |>
+    pivot_wider(
+      names_from = archetype,
+      values_from = value,
+      names_prefix = "Archetype_"
+    ),
+  digits = 3
+)
+```
+
+## Historical Archetype Prevalence
+
+```{r historical-archetype-prevalence}
+archetype_season_prevalence <- nba_archetypes |>
+  dplyr::count(
+    season,
+    archetype,
+    name = "observations"
+  ) |>
+  group_by(season) |>
+  mutate(
+    proportion = observations / sum(observations)
+  ) |>
+  ungroup()
+
+knitr::kable(
+  archetype_season_prevalence |>
+    select(-observations) |>
+    pivot_wider(
+      names_from = archetype,
+      values_from = proportion,
+      names_prefix = "Archetype_",
+      values_fill = 0
+    ),
+  digits = 3
+)
+
+ggplot(
+  archetype_season_prevalence,
+  aes(
+    x = season,
+    y = proportion,
+    fill = archetype
+  )
+) +
+  geom_area(
+    color = "white",
+    linewidth = 0.3
+  ) +
+  scale_fill_manual(
+    values = c(
+      "1" = "#2166AC",
+      "2" = "#D6604D",
+      "3" = "#43936C"
+    ),
+    labels = c(
+      "1" = "Geographical burden",
+      "2" = "Competitive congestion",
+      "3" = "Low scheduling burden"
+    )
+  ) +
+  scale_y_continuous(
+    labels = percent
+  ) +
+  scale_x_continuous(
+    breaks = seq(2006, 2020, 2)
+  ) +
+  labs(
+    title = "Historical Scheduling Archetype Prevalence",
+    x = "Season",
+    y = "Proportion of eligible team-games",
+    fill = "Archetype"
+  )
+```
+
+## Archetypes and Performance
+
+```{r archetype-performance}
+archetype_performance_summary <-
+  nba_archetype_characteristics |>
+  filter(
+    game_location %in% c("Home", "Away")
+  ) |>
+  group_by(
+    game_location,
+    archetype
+  ) |>
+  summarise(
+    observations = n(),
+    win_rate = mean(win),
+    mean_margin = mean(point_margin),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_defensive_rating = mean(
+      defensive_rating, na.rm = TRUE
+    ),
+    mean_net_rating = mean(
+      net_rating, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  archetype_performance_summary,
+  digits = 3
+)
+
+ggplot(
+  archetype_performance_summary,
+  aes(
+    x = archetype,
+    y = mean_margin,
+    fill = archetype
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.2f", mean_margin),
+      vjust = if_else(
+        mean_margin >= 0, -0.5, 1.5
+      )
+    )
+  ) +
+  facet_wrap(~ game_location) +
+  scale_fill_manual(
+    values = c(
+      "#2166AC",
+      "#D6604D",
+      "#43936C"
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.15, 0.15))
+  ) +
+  labs(
+    title = "Scheduling Archetypes and Performance",
+    subtitle = "Unadjusted descriptive comparisons",
+    x = "Archetype",
+    y = "Mean point margin"
+  )
+```
+
+
+# Final Exploratory Validation and Output Storage
+
+## Analytical Validation
+
+```{r final-eda-validation}
+eda_turnover_validation <- nba_train_regular |>
+  group_by(season) |>
+  summarise(
+    rating_coverage = mean(
+      is.finite(offensive_rating)
+    ),
+    mean_offensive_rating = mean(
+      offensive_rating, na.rm = TRUE
+    ),
+    mean_pace = mean(
+      pace, na.rm = TRUE
+    ),
+    mean_turnover_rate = mean(
+      turnover_rate, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  eda_turnover_validation,
+  digits = 4
+)
+
+eda_validation <- tibble(
+  check = c(
+    "Training and validation separation",
+    "Training and test separation",
+    "Unique matchup observations",
+    "Matchups restricted to training seasons",
+    "Historical replay excluded",
+    "Corrected turnover variable",
+    "Historical offensive rating coverage",
+    "Historical turnover consistency",
+    "PCA restricted to training seasons",
+    "PCA score dimensions",
+    "Unique PCA team-game observations",
+    "Finite PCA scores",
+    "Cluster assignment coverage",
+    "Archetype proportion consistency",
+    "Cluster subsampling repetitions"
+  ),
+  passed = c(
+    length(intersect(
+      nba_train$game_id,
+      nba_validation$game_id
+    )) == 0,
+
+    length(intersect(
+      nba_train$game_id,
+      nba_test$game_id
+    )) == 0,
+
+    !anyDuplicated(
+      nba_eda_matchups$game_id
+    ),
+
+    all(
+      nba_eda_matchups$season %in% train_seasons
+    ),
+
+    !any(
+      as.character(nba_eda_matchups$game_id) ==
+        "271219001"
+    ),
+
+    "actual_turnovers" %in%
+      names(nba_train_regular),
+
+    all(
+      eda_turnover_validation$rating_coverage > 0.98
+    ),
+
+    all(
+      eda_turnover_validation$mean_turnover_rate < 0.20
+    ),
+
+    all(
+      pca_scores$season %in% train_seasons
+    ),
+
+    length(pca_score_variables) == 9,
+
+    !anyDuplicated(
+      pca_scores[c("game_id", "team_id")]
+    ),
+
+    all(is.finite(
+      as.matrix(
+        pca_scores |>
+          select(all_of(pca_score_variables))
+      )
+    )),
+
+    nrow(nba_archetypes) == nrow(pca_scores),
+
+    abs(
+      sum(reference_cluster_summary$proportion) - 1
+    ) < 1e-10,
+
+    nrow(clustering_stability_results) == 50
+  )
+)
+
+knitr::kable(eda_validation)
+
+stopifnot(all(eda_validation$passed))
+```
+
+## Exploratory Output Directories
+
+```{r eda-output-directories}
+eda_results_directory <- "results/nba/eda"
+
+dir.create(
+  eda_results_directory,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+stopifnot(
+  dir.exists(eda_results_directory)
+)
+```
+
+## Exploratory Statistical Results
+
+```{r save-eda-statistical-results}
+eda_statistical_results <- list(
+  season_summary = season_summary,
+  split_summary = split_summary,
+  season_scheduling = season_scheduling,
+  travel_summary = travel_summary,
+  workload_summary = workload_summary,
+  rotation_summary = rotation_summary,
+  performance_descriptives = performance_descriptives,
+  season_performance = season_performance,
+  location_performance = location_performance,
+  rest_performance = rest_performance,
+  rest_difference_performance =
+    rest_difference_performance,
+  b2b_performance = b2b_performance,
+  joint_rest_performance = joint_rest_performance,
+  continuous_schedule_performance =
+    continuous_schedule_performance,
+  weekly_congestion_performance =
+    weekly_congestion_performance,
+  scheduling_outcome_correlation =
+    scheduling_outcome_correlation,
+  travel_recovery_performance =
+    travel_recovery_performance,
+  direction_recovery_performance =
+    direction_recovery_performance,
+  rotation_b2b_differences =
+    rotation_b2b_differences,
+  feature_variance_summary =
+    feature_variance_summary,
+  schedule_correlation_matrix =
+    schedule_correlation_matrix,
+  schedule_correlation_pairs =
+    schedule_correlation_pairs,
+  schedule_group_correlations =
+    schedule_group_correlations,
+  conditioning_summary = conditioning_summary
+)
+```
+
+## PCA Results
+
+```{r save-eda-pca-results}
+eda_pca_results <- list(
+  feature_groups = pca_feature_groups,
+  log_features = pca_log_features,
+  retained_components = pca_retained_components,
+  models = lapply(
+    grouped_pca_models,
+    function(model) {
+      model$x <- NULL
+      model
+    }
+  ),
+  sample_summary = pca_sample_summary,
+  season_coverage = pca_season_coverage,
+  variance_summary = pca_variance_summary,
+  retention_summary = pca_retention_summary,
+  retained_variance = pca_retained_variance,
+  loadings = imap_dfr(
+    grouped_pca_models,
+    function(model, group_name) {
+
+      as.data.frame(model$rotation) |>
+        rownames_to_column("feature") |>
+        pivot_longer(
+          -feature,
+          names_to = "component",
+          values_to = "loading"
+        ) |>
+        mutate(group = group_name)
+    }
+  ),
+  score_correlation = pca_score_correlation,
+  historical_trends = pca_historical_trends,
+  performance_correlation =
+    pca_performance_correlation,
+  temporal_stability = pca_temporal_stability
+)
+```
+
+## Clustering Results
+
+```{r save-eda-clustering-results}
+eda_clustering_results <- list(
+  reference_k = reference_cluster_k,
+  primary_components = pca_primary_components,
+  primary_center = attr(
+    clustering_primary_matrix,
+    "scaled:center"
+  ),
+  primary_scale = attr(
+    clustering_primary_matrix,
+    "scaled:scale"
+  ),
+  reference_centers = reference_cluster_centers,
+  reference_summary = reference_cluster_summary,
+  representation_summary =
+    clustering_representation_summary,
+  kmeans_evaluation =
+    clustering_kmeans_evaluation,
+  algorithm_evaluation =
+    clustering_algorithm_evaluation,
+  algorithm_agreement =
+    clustering_algorithm_agreement,
+  gmm_summary = gmm_model_summary,
+  stability_results =
+    clustering_stability_results,
+  stability_summary =
+    clustering_stability_summary,
+  season_stability =
+    clustering_season_stability,
+  component_profiles =
+    archetype_component_profiles,
+  original_profiles =
+    archetype_original_profiles,
+  season_prevalence =
+    archetype_season_prevalence,
+  performance_summary =
+    archetype_performance_summary
+)
+```
+
+## Persist Exploratory Outputs
+
+```{r persist-eda-outputs}
+eda_saved_objects <- list(
+  eda_statistical_results = eda_statistical_results,
+  eda_pca_results = eda_pca_results,
+  eda_clustering_results = eda_clustering_results,
+  pca_scores = pca_scores,
+  nba_archetypes = nba_archetypes,
+  eda_validation = eda_validation
+)
+
+eda_output_manifest <- purrr::imap_dfr(
+  eda_saved_objects,
+  function(object, object_name) {
+
+    output_path <- file.path(
+      eda_results_directory,
+      paste0(object_name, ".rds")
+    )
+
+    saveRDS(
+      object,
+      output_path,
+      compress = "gzip"
+    )
+
+    restored_object <- readRDS(output_path)
+
+    comparison <- all.equal(
+      object,
+      restored_object,
+      tolerance = 0,
+      check.attributes = TRUE
+    )
+
+    tibble(
+      object_name = object_name,
+      path = output_path,
+      file_size_mb =
+        file.info(output_path)$size / 1024^2,
+      strictly_identical = identical(
+        object,
+        restored_object
+      ),
+      verified = isTRUE(comparison),
+      diagnostic = if (isTRUE(comparison)) {
+        "Passed"
+      } else {
+        paste(comparison, collapse = "; ")
+      }
+    )
+  }
+)
+
+print(
+  eda_output_manifest |>
+    select(
+      object_name,
+      file_size_mb,
+      strictly_identical,
+      verified,
+      diagnostic
+    ),
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  all(eda_output_manifest$verified)
+)
+
+write_csv(
+  eda_output_manifest,
+  file.path(
+    eda_results_directory,
+    "eda_output_manifest.csv"
+  )
+)
+
+knitr::kable(
+  eda_output_manifest,
+  digits = 4
+)
+```
+
+## Session Information
+
+```{r eda-session-information}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    eda_results_directory,
+    "session_info.txt"
+  )
+)
+```
+
+## Completion Summary
+
+```{r eda-completion-summary}
+cat(
+  "\n",
+  "====================================================\n",
+  " NBA EXPLORATORY DATA ANALYSIS COMPLETED\n",
+  "====================================================\n",
+  " Training seasons:          ",
+  length(train_seasons), "\n",
+  " Training team-games:       ",
+  nrow(nba_train_regular), "\n",
+  " Non-neutral matchup games: ",
+  nrow(nba_eda_matchups), "\n",
+  " PCA observations:          ",
+  nrow(pca_scores), "\n",
+  " Original PCA features:     ",
+  length(pca_selected_features), "\n",
+  " Retained components:        ",
+  length(pca_score_variables), "\n",
+  " Scheduling archetypes:      ",
+  reference_cluster_k, "\n",
+  " Validation checks passed:   ",
+  sum(eda_validation$passed), "\n",
+  " Saved analytical objects:   ",
+  nrow(eda_output_manifest), "\n",
+  " Storage validation:         PASSED\n",
+  "====================================================\n",
+  sep = ""
+)
+```
